@@ -35,7 +35,7 @@ export const AUTH_EVENT = 'wb2api:auth-required'
 
 function authHeaders(): Record<string, string> {
   const k = getKey()
-  return k ? { Authorization: 'Bearer ' + k } : {}
+  return k ? { Authorization: 'Bearer ' + k, 'X-API-Key': k } : {}
 }
 
 async function handle<T>(r: Response): Promise<T> {
