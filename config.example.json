@@ -1,0 +1,116 @@
+{
+  "listen": ":7863",
+  "api_key": "test_key",
+  "auth_dir": "./auths",
+  "state_file": "./data/state.json",
+  "dns_servers": [],
+  "server": {
+    "read_timeout": "300s"
+  },
+  "panel": {
+    "package_detail_limit": 5,
+    "update_check": true,
+    "update_channel": "stable"
+  },
+  "logging": {
+    "request_archive_enabled": true,
+    "request_retention_days": 7,
+    "request_archive_max_mb": 100,
+    "request_client_info": true,
+    "task_log_enabled": true,
+    "task_log_retention_days": 30,
+    "task_log_max_mb": 20,
+    "system_log_enabled": true,
+    "system_log_retention_days": 30,
+    "system_log_max_mb": 50,
+    "usage_retention_days": 0,
+    "credit_log_enabled": true,
+    "credit_log_retention_days": 0,
+    "credit_log_max_mb": 20
+  },
+  "cooldown": {
+    "soft_rate": "600s",
+    "soft_rate_max": "2h"
+  },
+  "schedule": {
+    "checkin_hours": [9, 21],
+    "growth_hours": [1],
+    "travel_hours": [9, 21],
+    "activity_hours": [10],
+    "keepalive_hours": [22],
+    "blackcat_hours": [23],
+    "checkin_enabled": true,
+    "growth_enabled": true,
+    "travel_enabled": true,
+    "activity_enabled": true,
+    "keepalive_enabled": true,
+    "blackcat_enabled": true,
+    "balance_refresh_enabled": true,
+    "balance_refresh_minutes": 5,
+    "include_disabled_in_tasks": false
+  },
+  "global": {
+    "enabled": true,
+    "chat_base": "",
+    "billing_base": ""
+  },
+  "upstream": {
+    "timeout_seconds": 120,
+    "header_timeout_seconds": 120,
+    "idle_timeout_seconds": 300,
+    "user_agent": "",
+    "client_version": "",
+    "cli_version": "",
+    "client_name": "",
+    "device_token": "",
+    "device_token_file": "",
+    "passthrough_ip": false,
+    "model_optimization": false,
+    "tls_fingerprint": true
+  },
+  "features": {
+    "sanitize_blacklist_fingerprints": true
+  },
+  "prompt": {
+    "mode": "passthrough",
+    "file": ""
+  },
+  "upstash": {
+    "url": "",
+    "token": ""
+  },
+  "pool": {
+    "max_in_flight": 3,
+    "max_in_flight_global": 2,
+    "in_flight_wait": "30s",
+    "max_rpm": 0,
+    "max_rpm_global": 0,
+    "max_tpm": 0,
+    "max_tpm_global": 0,
+    "breaker_threshold": 3,
+    "breaker_cooldown": "30m",
+    "breaker_cooldown_max": "6h",
+    "degrade_threshold": 5,
+    "degrade_cooldown": "10m",
+    "degrade_cooldown_max": "2h",
+    "idle_weight_per_hour": 0.5,
+    "idle_weight_max": 5.0,
+    "prefer_expiring": true,
+    "expiring_soon": "168h",
+    "cost_explore_interval": "30m",
+    "credit_floor": 100,
+    "cross_realm": "off",
+    "restriction_wave_threshold": 2,
+    "restriction_wave_window": "15m",
+    "restriction_wave_pause": "30m"
+  },
+  "session_sticky": {
+    "enabled": true,
+    "ttl": "30m",
+    "gc_interval": "5m"
+  },
+  "model_routes": [],
+  "models": {
+    "hidden": []
+  }
+}
