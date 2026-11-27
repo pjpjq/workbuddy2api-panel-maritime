@@ -51,7 +51,7 @@ async function handle<T>(r: Response): Promise<T> {
 export async function api<T>(path: string, init: { method?: 'GET' | 'POST'; body?: unknown } = {}): Promise<T> {
   const headers = authHeaders()
   if (init.body !== undefined) headers['Content-Type'] = 'application/json'
-  const r = await fetch('/panel/api/' + path, {
+  const r = await fetch('./api/' + path, {
     method: init.method ?? 'GET',
     headers,
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
@@ -63,13 +63,13 @@ export const post = <T>(path: string, body?: unknown) => api<T>(path, { method: 
 
 /** 读纯文本接口（导出代理）；出错时同 api 的处理 */
 export async function apiText(path: string): Promise<string> {
-  const r = await fetch('/panel/api/' + path, { headers: authHeaders() })
+  const r = await fetch('./api/' + path, { headers: authHeaders() })
   if (!r.ok) return handle<never>(r)
   return r.text()
 }
 
 export async function upload<T>(path: string, form: FormData): Promise<T> {
-  const r = await fetch('/panel/api/' + path, { method: 'POST', body: form, headers: authHeaders() })
+  const r = await fetch('./api/' + path, { method: 'POST', body: form, headers: authHeaders() })
   return handle<T>(r)
 }
 

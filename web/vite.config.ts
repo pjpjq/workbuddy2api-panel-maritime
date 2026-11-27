@@ -10,7 +10,7 @@ import tailwindcss from '@tailwindcss/vite'
 // dist 不进版本库（只有 .gitkeep，emptyOutDir 会清掉它，postbuild 再补回来）；
 // Docker 镜像与 CI 发布的二进制会先构建前端，本地要先 npm run build 再 go build。
 export default defineConfig({
-  base: '/panel/',
+  base: './',
   plugins: [react(), tailwindcss()],
   build: {
     outDir: '../internal/panel/dist',
