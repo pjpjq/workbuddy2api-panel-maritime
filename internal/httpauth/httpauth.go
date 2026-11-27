@@ -30,28 +30,24 @@ func VerifyBearer(r *http.Request, key string) bool {
 	if key == "" {
 		return true
 	}
-	authz := r.Header.Get("Authorization")
-	if !strings.HasPrefix(authz, bearerPrefix) {
+	tok := Token(r, true)
+	if tok == "" {
 		// 缺头/方案不对：仍走一次摘要比较，保持耗时形状一致。
 		subtle.ConstantTimeCompare(digest(""), digest(key))
 		return false
 	}
-	tok := authz[len(bearerPrefix):]
 	return subtle.ConstantTimeCompare(digest(tok), digest(key)) == 1
 }
 
 // Token 取出请求带的密钥：Authorization: Bearer <密钥>；xAPIKey 为 true 时，没带 Authorization 头
-// 再认 x-api-key（Anthropic SDK 的默认头，Claude Code 设 ANTHROPIC_API_KEY 时只发它）。带了
-// Authorization 却不是 Bearer 时当作没带密钥，不再看 x-api-key。
+// 或 Authorization 不是 Bearer 再认 x-api-key（Anthropic SDK 的默认头，Claude Code 设
+// ANTHROPIC_API_KEY 时只发它；Maritime 网关也会剥离 Authorization）。
 func Token(r *http.Request, xAPIKey bool) string {
 	authz := r.Header.Get("Authorization")
-	if authz == "" {
+	if authz == "" || !strings.HasPrefix(authz, bearerPrefix) {
 		if xAPIKey {
 			return r.Header.Get("X-Api-Key")
 		}
-		return ""
-	}
-	if !strings.HasPrefix(authz, bearerPrefix) {
 		return ""
 	}
 	return authz[len(bearerPrefix):]

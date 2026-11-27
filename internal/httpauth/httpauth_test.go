@@ -65,7 +65,7 @@ func TestToken(t *testing.T) {
 		{"不认 x-api-key 时忽略它", false, "", "sk-abc", ""},
 		{"认 x-api-key", true, "", "sk-abc", "sk-abc"},
 		{"两个头都带时只看 Authorization", true, "Bearer sk-a", "sk-b", "sk-a"},
-		{"Authorization 不是 Bearer", true, "Basic xxx", "sk-b", ""},
+		{"Authorization 不是 Bearer 时回退 x-api-key", true, "Basic xxx", "sk-b", "sk-b"},
 		{"都不带", true, "", "", ""},
 	}
 	for _, c := range cases {
@@ -78,6 +78,15 @@ func TestToken(t *testing.T) {
 				t.Errorf("Token(authz=%q, x-api-key=%q, %v) = %q, want %q", c.authz, c.apiKey, c.xAPIKey, got, c.want)
 			}
 		})
+	}
+}
+
+// TestVerifyBearerAcceptsXAPIKey Maritime 网关会剥离 Authorization，只转发 x-api-key。
+func TestVerifyBearerAcceptsXAPIKey(t *testing.T) {
+	r := req("")
+	r.Header.Set("X-Api-Key", "sk-abc123")
+	if !VerifyBearer(r, "sk-abc123") {
+		t.Error("x-api-key must authenticate when Authorization is stripped")
 	}
 }
 

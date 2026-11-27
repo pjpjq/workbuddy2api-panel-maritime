@@ -80,7 +80,7 @@ func TestKeyAuth(t *testing.T) {
 		"管理员密钥":                   {"/v1/chat/completions", "Authorization", "Bearer sk-admin", 200, ""},
 		"客户端密钥":                   {"/v1/chat/completions", "Authorization", "Bearer " + on.Secret, 200, ""},
 		"Claude Code 用 x-api-key": {"/v1/messages", "X-Api-Key", on.Secret, 200, ""},
-		"聊天接口不认 x-api-key":        {"/v1/chat/completions", "X-Api-Key", on.Secret, 401, "missing or invalid API key"},
+		"聊天接口也认 x-api-key（Maritime 网关）": {"/v1/chat/completions", "X-Api-Key", on.Secret, 200, ""},
 		"错的密钥":                    {"/v1/chat/completions", "Authorization", "Bearer sk-nope", 401, "missing or invalid API key"},
 		"停用":                      {"/v1/chat/completions", "Authorization", "Bearer " + off.Secret, 401, "「停用的」已停用"},
 		"过期":                      {"/v1/messages", "X-Api-Key", old.Secret, 401, "「过期的」已于北京时间"},
