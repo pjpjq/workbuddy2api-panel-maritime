@@ -1,0 +1,84 @@
+name: Maritime 自动更新
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: maritime-auto-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    if: github.repository == 'pjpjq/workbuddy2api-panel-maritime' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOMAXPROCS: '2'
+      GOMEMLIMIT: 1GiB
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 验证自动更新工具
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: 检查并合并上游稳定版
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/yreidev/workbuddy2api-panel/releases/latest > "$RUNNER_TEMP/release.json"
+          python3 .github/scripts/sync_upstream.py prepare "$RUNNER_TEMP/release.json"
+      - uses: actions/setup-node@v4
+        if: steps.sync.outputs.changed == 'true'
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@v5
+        if: steps.sync.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+      - name: 构建并验证前端
+        if: steps.sync.outputs.changed == 'true'
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: 验证并构建网关
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          go vet ./...
+          go test -p 2 -count=1 -timeout=180s ./...
+          (cd third_party/req && go test -p 2 ./...)
+          CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/wb2api" ./cmd/server
+      - name: 发布已验证的签名提交
+        if: steps.sync.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          python3 .github/scripts/sync_upstream.py commit-input "$GITHUB_REPOSITORY" main \
+            "chore(upstream): 同步稳定版 $RELEASE_TAG" > "$RUNNER_TEMP/commit.json"
+          gh api graphql --input "$RUNNER_TEMP/commit.json" > "$RUNNER_TEMP/published.json"
+          jq -e '.data.createCommitOnBranch.commit.signature.isValid == true' "$RUNNER_TEMP/published.json"
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$(jq -r '.data.createCommitOnBranch.commit.oid' "$RUNNER_TEMP/published.json")"
+      - name: 部署并验证现役面板
+        env:
+          MARITIME_TOKEN: ${{ secrets.MARITIME_TOKEN }}
+          WORKBUDDY_API_KEY: ${{ secrets.WORKBUDDY_API_KEY }}
+          RELEASE_TAG: ${{ steps.sync.outputs.tag }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ -f "$RUNNER_TEMP/published.json" ]]; then
+            commit=$(jq -r '.data.createCommitOnBranch.commit.oid' "$RUNNER_TEMP/published.json")
+          fi
+          python3 .github/scripts/deploy_maritime.py "$commit" "${RELEASE_TAG#v}"

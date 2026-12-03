@@ -11,6 +11,8 @@ concurrency:
 
 jobs:
   release:
+    # Maritime 适配版由 maritime-auto-update 验证和部署，避免另发原版更新包。
+    if: github.repository == 'yreidev/workbuddy2api-panel'
     permissions:
       contents: write
       packages: write
