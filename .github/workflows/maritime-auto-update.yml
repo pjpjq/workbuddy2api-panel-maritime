@@ -1,8 +1,6 @@
 name: Maritime 自动更新
 
 on:
-  schedule:
-    - cron: '23 * * * *'
   workflow_dispatch:
 
 concurrency:

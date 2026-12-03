@@ -18,17 +18,22 @@
 ### Maritime 自动更新
 
 此 Maritime 适配版基于 [workbuddy2api-panel](https://github.com/yreidev/workbuddy2api-panel)，
-源码和署名保留在本仓库。`.github/workflows/maritime-auto-update.yml` 每小时第 23 分钟
-检查上游最新正式版，也可在 Actions 手动运行。同步基线见 `.github/upstream.json`。
+源码和署名保留在本仓库。macminim2 的用户 crontab 每小时第 23 分钟执行
+`.github/scripts/run_maritime_update.py`，在本机检查、构建和部署上游最新正式版。
+GitHub Actions 仅保留手动运行入口。同步基线见 `.github/upstream.json`。
 同步采用三方合并，保留持久卷、URL 前缀和 `X-API-Key` 适配；`.github/` 自动化由本仓库维护。
 冲突、降级、测试或构建失败时不发布源码、不部署。前端完整构建和 Go 测试通过后，
 GitHub 创建签名提交，再按该提交部署到现有服务；验证实际版本、面板 API 和静态资源。
 部署终态失败或新版验收失败时退回原镜像；部署观测超时则保留原部署等待排查，不重复提交。
 若源码已发布但部署未完成，下次任务会继续核对实际运行版本。
 
-Actions 需配置 `MARITIME_TOKEN` 和现役面板主密钥 `WORKBUDDY_API_KEY` 两个加密 secret。
+本机凭据位于 `~/.config/workbuddy2api-maritime/updater.json`（权限 0600），包含
+`GH_TOKEN`、`MARITIME_TOKEN` 和现役面板主密钥 `WORKBUDDY_API_KEY`。
+cron 使用独立 worktree 和文件锁；低优先级运行，Go 并行度限制为 2，验证原生测试及 Linux 编译。
+结果和日志位于 `~/.local/state/workbuddy2api-maritime/{last_run.json,cron.log}`。
+Actions 手动入口仍使用 `MARITIME_TOKEN` 和 `WORKBUDDY_API_KEY` 两个加密 secret。
 不直接使用面板的原版二进制更新，以免覆盖 Maritime 适配；账号、配置和用量仍保存在 `/data`。
-GitHub 定时任务可能延迟；可用 Actions 的手动运行立即检查。
+本机睡眠或关机时 cron 不补跑；macminim2 当前配置为接电不自动睡眠。
 
 | 方式 | 适合 | 需要 |
 |---|---|---|
