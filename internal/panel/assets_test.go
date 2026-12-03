@@ -182,19 +182,19 @@ func TestBuiltDistIsServable(t *testing.T) {
 	p := newTestPanel()
 	body := string(index)
 
-	if !strings.Contains(body, `<script type="module" crossorigin src="/panel/assets/`) {
+	if !strings.Contains(body, `<script type="module" crossorigin src="./assets/`) {
 		t.Error("index.html 必须以同源外链加载入口模块（内联脚本会被 CSP 拦掉）")
 	}
 	if strings.Contains(body, "<script>\n") || strings.Contains(body, "<script> ") {
 		t.Error("index.html 含内联 <script> 块，CSP 会拦截")
 	}
 
-	refs := regexp.MustCompile(`(?:src|href)="(/panel/[^"]+)"`).FindAllStringSubmatch(body, -1)
+	refs := regexp.MustCompile(`(?:src|href)="(\./[^"]+)"`).FindAllStringSubmatch(body, -1)
 	if len(refs) < 3 {
 		t.Fatalf("index.html 引用的资源只有 %d 个，dist 可能不完整", len(refs))
 	}
 	for _, m := range refs {
-		url := m[1]
+		url := "/panel/" + strings.TrimPrefix(m[1], "./")
 		rec := get(p, "GET", url)
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s: code=%d want 200", url, rec.Code)

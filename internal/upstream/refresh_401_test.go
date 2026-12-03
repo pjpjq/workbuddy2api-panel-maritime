@@ -198,6 +198,32 @@ func TestRefreshAfter401SessionDeadAndCooldown(t *testing.T) {
 	}
 }
 
+func TestRefreshAfter401DoesNotConsumeRotatedToken(t *testing.T) {
+	var refreshCalls atomic.Int32
+	f := newUpFake(t)
+	f.onFunc(http.MethodPost, "/v2/plugin/auth/token/refresh", func(r *upReq) (*http.Response, error) {
+		refreshCalls.Add(1)
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"next-at","refreshToken":"next-rt","expiresIn":3600}}`), nil
+	})
+	f.on(http.MethodGet, "/v2/plugin/account", 200, `{"code":0,"data":{"uid":"u-rotated"}}`)
+	a := &auth.Auth{UID: "u-rotated", AccessToken: "fresh-at", RefreshToken: "fresh-rt"}
+	c := upClient(f)
+
+	// 模拟旧 401 检查后，另一路已完成刷新并移除了在途票据。
+	if err := c.refreshToken(a, "old-at"); err != nil {
+		t.Fatal(err)
+	}
+	if refreshCalls.Load() != 0 || a.RefreshTokenValue() != "fresh-rt" {
+		t.Fatal("迟到的旧 401 不应消费已轮换的新刷新令牌")
+	}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatal(err)
+	}
+	if refreshCalls.Load() != 1 || a.AccessTokenValue() != "next-at" {
+		t.Fatal("主动保活仍应刷新当前令牌")
+	}
+}
+
 func newStringReadCloser(s string) *stringRC { return &stringRC{Reader: strings.NewReader(s)} }
 
 type stringRC struct{ *strings.Reader }

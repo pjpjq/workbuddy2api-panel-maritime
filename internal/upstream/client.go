@@ -1070,8 +1070,17 @@ const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 // 失效。官方还核对账号类型、登录域等，网关不存类型、登录域照旧换成新值（见
 // docs/official-client.md 的刷新令牌一节）。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	return c.refreshToken(a, "")
+}
+
+func (c *Client) refreshToken(a *auth.Auth, usedToken string) error {
 	key := refreshKey(a)
 	c.refreshMu.Lock()
+	// 迟到的 401 可能在单飞结束后才到这里，登记前再次核对令牌。
+	if cur := strings.TrimSpace(a.AccessTokenValue()); usedToken != "" && cur != "" && cur != usedToken {
+		c.refreshMu.Unlock()
+		return nil
+	}
 	if c.refreshInFlight == nil {
 		c.refreshInFlight = make(map[string]*refreshFlight)
 	}
@@ -1178,7 +1187,7 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 	}
 	c.refreshMu.Unlock()
 
-	if err := c.RefreshToken(a); err != nil {
+	if err := c.refreshToken(a, used); err != nil {
 		if refreshAfter401Cooldown > 0 {
 			c.refreshMu.Lock()
 			if c.refresh401Fail == nil {
