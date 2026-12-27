@@ -52,7 +52,6 @@ COPY internal/providers/NOTICE /app/internal/providers/NOTICE
 COPY internal/providers/cosy/NOTICE /app/internal/providers/cosy/NOTICE
 # Maritime 运行时以 root 启动，初始化持久卷后降权到 app；/data 是平台持久卷。
 RUN apk add --no-cache su-exec
-COPY config.maritime.json /app/config.maritime.json
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod 755 /app/entrypoint.sh
 EXPOSE 18789

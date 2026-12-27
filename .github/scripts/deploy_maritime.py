@@ -14,7 +14,8 @@ import urllib.request
 API = "https://api.maritime.sh"
 AGENT = "ea8f768d-d7a5-44ab-8aaa-c7bab5304e34"
 REPOSITORY = "https://github.com/pjpjq/workbuddy2api-panel-maritime"
-PUBLIC = f"{API}/a/{AGENT}"
+PUBLIC = f"https://{AGENT}.mtm.sh"
+PUBLIC_USER_AGENT = "wb2api-maritime-deploy/1.0"
 
 
 class DeploymentFailed(RuntimeError):
@@ -69,21 +70,32 @@ def running_version():
 def verify_public(expected):
     request = urllib.request.Request(
         PUBLIC + "/panel/api/version",
-        headers={"X-API-Key": os.environ["WORKBUDDY_API_KEY"]},
+        headers={
+            "Authorization": "Bearer " + os.environ["WORKBUDDY_API_KEY"],
+            "User-Agent": PUBLIC_USER_AGENT,
+        },
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         version = json.load(response)["version"]
     if version != expected:
         raise RuntimeError(f"面板版本 {version} 与目标 {expected} 不一致")
-    with urllib.request.urlopen(PUBLIC + "/panel/", timeout=30) as response:
+    panel_request = urllib.request.Request(
+        PUBLIC + "/panel/",
+        headers={"User-Agent": PUBLIC_USER_AGENT},
+    )
+    with urllib.request.urlopen(panel_request, timeout=30) as response:
         html = response.read().decode()
-    match = re.search(r'<script\b[^>]*\bsrc="(\./assets/[^"?]+\.js)"', html)
+    match = re.search(r'<script\b[^>]*\bsrc="(/panel/assets/[^"?]+\.js)"', html)
     if not match:
-        raise RuntimeError("面板资源缺少 Maritime 相对路径适配")
-    with urllib.request.urlopen(PUBLIC + "/panel/" + match[1][2:], timeout=30) as response:
+        raise RuntimeError("面板资源未按纯上游根路径 /panel/assets/ 输出")
+    asset_request = urllib.request.Request(
+        PUBLIC + match[1],
+        headers={"User-Agent": PUBLIC_USER_AGENT},
+    )
+    with urllib.request.urlopen(asset_request, timeout=30) as response:
         script = response.read()
-    if b"X-API-Key" not in script:
-        raise RuntimeError("面板前端缺少 Maritime 鉴权适配")
+    if not script.strip():
+        raise RuntimeError("面板前端入口脚本为空")
 
 
 def deploy(source):

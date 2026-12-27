@@ -84,6 +84,40 @@ class DeploymentTests(unittest.TestCase):
             deploy.main("a" * 40, "1.15.3")
         self.assertEqual(launch.call_count, 1)
 
+    def test_verify_public_uses_mtm_subdomain_bearer_and_upstream_assets(self):
+        class FakeResp:
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.body
+
+        seen = []
+
+        def fake_urlopen(req, timeout=30):
+            seen.append((req.full_url, dict(req.header_items())))
+            if req.full_url.endswith("/panel/api/version"):
+                return FakeResp(b'{"version":"1.16.1"}')
+            if req.full_url.endswith("/panel/"):
+                return FakeResp(b'<script type="module" src="/panel/assets/app.js"></script>')
+            if req.full_url.endswith("/panel/assets/app.js"):
+                return FakeResp(b"console.log('ok')")
+            raise AssertionError(req.full_url)
+
+        with patch.dict(os.environ, {"WORKBUDDY_API_KEY": "secret-key"}), \
+                patch.object(deploy.urllib.request, "urlopen", side_effect=fake_urlopen):
+            deploy.verify_public("1.16.1")
+        self.assertEqual(seen[0][0], f"https://{deploy.AGENT}.mtm.sh/panel/api/version")
+        self.assertEqual(seen[0][1]["Authorization"], "Bearer secret-key")
+        self.assertEqual(seen[0][1]["User-agent"], deploy.PUBLIC_USER_AGENT)
+        self.assertEqual(seen[2][0], f"https://{deploy.AGENT}.mtm.sh/panel/assets/app.js")
+
 
 if __name__ == "__main__":
     unittest.main()

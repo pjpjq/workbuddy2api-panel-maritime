@@ -6,10 +6,11 @@
 set -eu
 
 mkdir -p /data/auths /data/panel
-if [ ! -f /data/panel/config.json ]; then
-  cp /app/config.maritime.json /data/panel/config.json
-fi
 chown -R app:app /data/auths /data/panel
 cd /data/panel
+
+export WB2A_LISTEN="${WB2A_LISTEN:-:18789}"
+export WB2A_AUTH_DIR="${WB2A_AUTH_DIR:-/data/auths}"
+export WB2A_STATE_FILE="${WB2A_STATE_FILE:-/data/panel/state.json}"
 
 exec su-exec app /app/wb2api -config /data/panel/config.json
