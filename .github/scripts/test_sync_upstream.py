@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import sync_upstream as sync
 
@@ -218,6 +219,22 @@ class SyncUpstreamTests(unittest.TestCase):
         self.assertEqual(result.stdout, "changed=false\ntag=v1.15.1\n")
         self.assertEqual(output_path.read_text(), result.stdout)
         self.assert_clean()
+
+    def test_git_fetch_retries_transient_error_and_fails_fast_otherwise(self):
+        with patch.object(sync, "git", side_effect=[
+            ValueError("fatal: unable to access '...': Error in the HTTP2 framing layer"),
+            b"",
+        ]) as git_call, patch.object(sync.time, "sleep") as sleep_call:
+            sync.git_fetch(self.fork, "origin", "main", delays=(1, 2))
+        self.assertEqual(git_call.call_count, 2)
+        sleep_call.assert_called_once_with(1)
+
+        with patch.object(sync, "git", side_effect=ValueError("fatal: couldn't find remote ref bad")) as git_call, \
+                patch.object(sync.time, "sleep") as sleep_call:
+            with self.assertRaisesRegex(ValueError, "couldn't find remote ref"):
+                sync.git_fetch(self.fork, "origin", "bad", delays=(1, 2))
+        self.assertEqual(git_call.call_count, 1)
+        sleep_call.assert_not_called()
 
 
 if __name__ == "__main__":

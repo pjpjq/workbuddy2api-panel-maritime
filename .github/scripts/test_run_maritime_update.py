@@ -86,6 +86,49 @@ class CronUpdateTests(unittest.TestCase):
                 self.assertEqual(runner.main(), 0)
                 self.assertFalse((state / "last_run.json").exists())
 
+    def test_configure_network_env_inherits_reachable_proxy_and_sets_http11(self):
+        env = {}
+        with patch.object(runner.urllib.request, "getproxies", return_value={
+            "http": "http://127.0.0.1:6324",
+            "https": "http://127.0.0.1:6324",
+        }), patch.object(runner, "_proxy_reachable", return_value=True):
+            runner.configure_network_env(env)
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:6324")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:6324")
+        self.assertEqual(env["https_proxy"], "http://127.0.0.1:6324")
+        self.assertEqual(env["NO_PROXY"], "127.0.0.1,localhost")
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.version")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "HTTP/1.1")
+
+    def test_configure_network_env_skips_unreachable_proxy(self):
+        env = {}
+        with patch.object(runner.urllib.request, "getproxies", return_value={
+            "https": "http://127.0.0.1:6324",
+        }), patch.object(runner, "_proxy_reachable", return_value=False):
+            runner.configure_network_env(env)
+        self.assertNotIn("HTTPS_PROXY", env)
+        self.assertNotIn("https_proxy", env)
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "HTTP/1.1")
+
+    def test_run_with_retry_retries_transient_error_only(self):
+        transient = subprocess.CalledProcessError(1, ("gh",), "", "HTTP 502 Bad Gateway")
+        ok = subprocess.CompletedProcess(("gh",), 0, stdout="{}")
+        with patch.object(runner, "run", side_effect=[transient, ok]) as call_run, \
+                patch.object(runner.time, "sleep") as sleep_call:
+            res = runner.run_with_retry(Path.cwd(), "gh", "api", "user", delays=(1, 2))
+        self.assertEqual(res.stdout, "{}")
+        self.assertEqual(call_run.call_count, 2)
+        sleep_call.assert_called_once_with(1)
+
+        auth_err = subprocess.CalledProcessError(1, ("gh",), "", "HTTP 401 Unauthorized")
+        with patch.object(runner, "run", side_effect=auth_err) as call_run, \
+                patch.object(runner.time, "sleep") as sleep_call:
+            with self.assertRaises(subprocess.CalledProcessError):
+                runner.run_with_retry(Path.cwd(), "gh", "api", "user", delays=(1, 2))
+        self.assertEqual(call_run.call_count, 1)
+        sleep_call.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

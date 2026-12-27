@@ -12,11 +12,36 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 UPSTREAM = "yreidev/workbuddy2api-panel"
 UPSTREAM_URL = f"https://github.com/{UPSTREAM}.git"
 STATE_FILE = ".github/upstream.json"
+FETCH_RETRY_DELAYS = (2, 4)
+TRANSIENT_NETWORK_MARKERS = (
+    "unable to access",
+    "http2",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "early eof",
+    "unexpected eof",
+    "expected flush",
+    "invalid index-pack",
+    "ssl",
+    "tls",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "temporarily unavailable",
+    "could not resolve",
+)
+
+
+def is_transient_network_error(message):
+    lowered = (message or "").lower()
+    return any(marker in lowered for marker in TRANSIENT_NETWORK_MARKERS)
 
 
 def git(root, *args, input=None):
@@ -26,6 +51,16 @@ def git(root, *args, input=None):
     if result.returncode:
         raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
     return result.stdout
+
+
+def git_fetch(root, *args, delays=FETCH_RETRY_DELAYS):
+    for attempt in range(len(delays) + 1):
+        try:
+            return git(root, "fetch", *args)
+        except ValueError as error:
+            if attempt >= len(delays) or not is_transient_network_error(str(error)):
+                raise
+            time.sleep(delays[attempt])
 
 
 def version(tag):
@@ -63,8 +98,8 @@ def prepare(root, release):
     if target_version == current_version:
         return False, tag
 
-    git(root, "fetch", "--no-tags", UPSTREAM_URL, base)
-    git(root, "fetch", "--no-tags", UPSTREAM_URL, f"refs/tags/{tag}")
+    git_fetch(root, "--no-tags", UPSTREAM_URL, base)
+    git_fetch(root, "--no-tags", UPSTREAM_URL, f"refs/tags/{tag}")
     target = git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode().strip()
     git(root, "merge-base", "--is-ancestor", base, target)
     patch = git(root, "diff", "--binary", base, target, "--", ".", ":!.github")

@@ -32,7 +32,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldfl
 
 FROM alpine:3.20
 # python3：login.sh 的 JSON 解析 / 签到 / 落盘；bash：shell 脚本体。
-RUN apk add --no-cache wget ca-certificates tzdata python3 bash gcompat libstdc++ proxychains-ng su-exec \
+RUN apk add --no-cache wget ca-certificates tzdata python3 bash gcompat libstdc++ proxychains-ng \
  && adduser -D -u 10001 app \
  && mkdir -p /app/auths /app/data \
  && ln -s /app/data/qoder-umid/sdk /home/app/.config \
@@ -46,14 +46,15 @@ COPY --from=build /out/login /app/login
 COPY --from=build /out/credit /app/credit
 COPY --from=build /out/login.sh /out/signin.sh /out/credit.sh /app/
 COPY scripts/probe_active.py /app/scripts/probe_active.py
-COPY config.maritime.json /app/config.maritime.json
-COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod 755 /app/entrypoint.sh
 # 许可证随程序一起分发（AGPL-3.0 与附加条款）
 COPY LICENSE NOTICE /app/
 COPY internal/providers/NOTICE /app/internal/providers/NOTICE
 COPY internal/providers/cosy/NOTICE /app/internal/providers/cosy/NOTICE
 # Maritime 运行时以 root 启动，初始化持久卷后降权到 app；/data 是平台持久卷。
+RUN apk add --no-cache su-exec
+COPY config.maritime.json /app/config.maritime.json
+COPY entrypoint.sh /app/entrypoint.sh
+RUN chmod 755 /app/entrypoint.sh
 EXPOSE 18789
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
   CMD wget -qO- http://127.0.0.1:18789/healthz || exit 1

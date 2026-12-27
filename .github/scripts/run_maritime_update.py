@@ -10,12 +10,57 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.parse
+import urllib.request
 
 import deploy_maritime as deploy
 import sync_upstream as sync
+
+
+API_RETRY_DELAYS = (2, 4)
+
+
+def _proxy_reachable(proxy_url, timeout=1.0):
+    parsed = urllib.parse.urlsplit(proxy_url if "://" in proxy_url else f"http://{proxy_url}")
+    if not parsed.hostname or not parsed.port:
+        return False
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def configure_network_env(env):
+    """继承存活的本机系统代理（供 cron 中的 git/gh/go/npm 使用）并固定 Git 为 HTTP/1.1。"""
+    proxies = urllib.request.getproxies()
+    inherited = False
+    for scheme in ("http", "https"):
+        upper = f"{scheme.upper()}_PROXY"
+        lower = f"{scheme}_proxy"
+        if env.get(upper) or env.get(lower):
+            continue
+        candidate = proxies.get(scheme)
+        if candidate and _proxy_reachable(candidate):
+            env[upper] = candidate
+            env[lower] = candidate
+            inherited = True
+    if inherited:
+        for key in ("NO_PROXY", "no_proxy"):
+            if not env.get(key):
+                env[key] = "127.0.0.1,localhost"
+
+    count = int(env.get("GIT_CONFIG_COUNT") or "0")
+    existing_keys = {env.get(f"GIT_CONFIG_KEY_{i}", "").lower() for i in range(count)}
+    if "http.version" not in existing_keys:
+        env[f"GIT_CONFIG_KEY_{count}"] = "http.version"
+        env[f"GIT_CONFIG_VALUE_{count}"] = "HTTP/1.1"
+        env["GIT_CONFIG_COUNT"] = str(count + 1)
 
 
 def run(root, *args, input=None, capture_output=False, env=None):
@@ -38,9 +83,20 @@ def run(root, *args, input=None, capture_output=False, env=None):
         return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
 
 
+def run_with_retry(root, *args, delays=API_RETRY_DELAYS, **kwargs):
+    for attempt in range(len(delays) + 1):
+        try:
+            return run(root, *args, **kwargs)
+        except subprocess.CalledProcessError as error:
+            detail = f"{error.stderr or ''}\n{error.stdout or ''}"
+            if attempt >= len(delays) or not sync.is_transient_network_error(detail):
+                raise
+            time.sleep(delays[attempt])
+
+
 def update(root, temporary):
-    release = json.loads(run(root, "gh", "api", f"repos/{sync.UPSTREAM}/releases/latest",
-                             capture_output=True).stdout)
+    release = json.loads(run_with_retry(root, "gh", "api", f"repos/{sync.UPSTREAM}/releases/latest",
+                                        capture_output=True).stdout)
     changed, tag = sync.prepare(root, release)
     commit = sync.git(root, "rev-parse", "HEAD").decode().strip()
     if changed:
@@ -64,7 +120,7 @@ def update(root, temporary):
         if result["signature"]["isValid"] is not True:
             raise RuntimeError("GitHub 提交签名未通过验证")
         commit = result["oid"]
-        sync.git(root, "fetch", "origin", "main")
+        sync.git_fetch(root, "origin", "main")
         if sync.git(root, "rev-parse", "FETCH_HEAD").decode().strip() != commit:
             raise RuntimeError("远端 main 与签名提交不一致，不部署")
     deploy.main(commit, tag[1:])
@@ -99,14 +155,16 @@ def main():
                 "NODE_OPTIONS": "--max-old-space-size=1024", "PYTHONDONTWRITEBYTECODE": "1",
                 "GIT_TERMINAL_PROMPT": "0",
             })
+            configure_network_env(os.environ)
             repository = Path(__file__).resolve().parents[2]
             origin = sync.git(repository, "remote", "get-url", "origin").decode().strip()
             if origin.removesuffix(".git") != deploy.REPOSITORY:
                 raise RuntimeError("本机仓库与现役服务不一致")
-            account = json.loads(run(repository, "gh", "api", "user", capture_output=True).stdout)
+            account = json.loads(run_with_retry(repository, "gh", "api", "user",
+                                                capture_output=True).stdout)
             if account["login"].lower() != "pjpjq":
                 raise RuntimeError("GitHub 凭据不是目标仓库账号")
-            sync.git(repository, "fetch", "origin", "main")
+            sync.git_fetch(repository, "origin", "main")
             with tempfile.TemporaryDirectory(prefix="run-", dir=state) as directory:
                 temporary = Path(directory)
                 root = temporary / "source"
