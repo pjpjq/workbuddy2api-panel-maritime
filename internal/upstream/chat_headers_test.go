@@ -29,11 +29,11 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 		ent            string
 		cliVer, cliPrd string
 	}{
-		{"国内版个人号", cnAuth(), "www.codebuddy.cn", "", "5.11.3", "WorkBuddy"},
-		{"国内版企业号", cnEnt, "www.codebuddy.cn", "corp-cn", "5.11.3", "WorkBuddy"},
-		{"国内版没有登录域", &auth.Auth{UID: "u-cn", AccessToken: "tok"}, "", "", "5.11.3", "WorkBuddy"},
-		{"国际版个人号", globalAuth(), "www.workbuddy.ai", "", "5.11.7", "workbuddy-ai"},
-		{"国际版企业号", glEnt, "www.workbuddy.ai", "corp-g", "5.11.7", "workbuddy-ai"},
+		{"国内版个人号", cnAuth(), "www.codebuddy.cn", "", "5.13.2", "WorkBuddy"},
+		{"国内版企业号", cnEnt, "www.codebuddy.cn", "corp-cn", "5.13.2", "WorkBuddy"},
+		{"国内版没有登录域", &auth.Auth{UID: "u-cn", AccessToken: "tok"}, "", "", "5.13.2", "WorkBuddy"},
+		{"国际版个人号", globalAuth(), "www.workbuddy.ai", "", "5.13.4", "workbuddy-ai"},
+		{"国际版企业号", glEnt, "www.workbuddy.ai", "corp-g", "5.13.4", "workbuddy-ai"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -51,18 +51,20 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 				"X-Agent-Intent":    "craft",
 				"X-Agent-Type":      "main",
 				"X-Agent-Runtime":   "local-agent",
+				"X-Agent-Core":      "agent-cli",
+				"X-Feature-Module":  "",
 				"X-Agent-Purpose":   "conversation",
 				"X-Private-Data":    "true",
 				"X-Product":         "SaaS",
 				"X-Client-Version":  tc.cliVer,
 				"X-Client-Platform": "macos",
 				"X-Client-Product":  tc.cliPrd,
-				// OpenAI SDK 的 8 个 X-Stainless-*（见 injectSDKHeaders）：两域内置 CLI 同一份 SDK，
+				// OpenAI SDK 的 8 个 X-Stainless-*（见 injectSDKHeaders）：两域内置 CLI 同为 7.39.0，
 				// 设备指纹是 Mac arm64、Electron 内置 v22.21.1，取值与域无关。
 				"X-Stainless-Retry-Count":     "0",
 				"X-Stainless-Timeout":         "1200",
 				"X-Stainless-Lang":            "js",
-				"X-Stainless-Package-Version": "6.25.0",
+				"X-Stainless-Package-Version": "7.39.0",
 				"X-Stainless-OS":              "MacOS",
 				"X-Stainless-Arch":            "arm64",
 				"X-Stainless-Runtime":         "node",
@@ -70,8 +72,10 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 			}
 			for k, v := range want {
 				got, present := req.Header.Get(k), len(req.Header.Values(k)) > 0
-				if got != v || present != (v != "") {
-					t.Errorf("%s = %q（发了=%v），want %q", k, got, present, v)
+				// X-Feature-Module 官方发空值头：值为空但仍要存在。
+				wantPresent := v != "" || k == "X-Feature-Module"
+				if got != v || present != wantPresent {
+					t.Errorf("%s = %q（发了=%v），want %q（发了=%v）", k, got, present, v, wantPresent)
 				}
 			}
 			for _, k := range []string{
@@ -182,7 +186,7 @@ func TestChatHeadersSDKHeaders(t *testing.T) {
 	for _, k := range []string{
 		"X-Stainless-Retry-Count", "X-Stainless-Timeout", "X-Stainless-Lang", "X-Stainless-Package-Version",
 		"X-Stainless-OS", "X-Stainless-Arch", "X-Stainless-Runtime", "X-Stainless-Runtime-Version",
-		"X-Client-Version", "X-Client-Platform", "X-Client-Product",
+		"X-Client-Version", "X-Client-Platform", "X-Client-Product", "X-Feature-Module",
 	} {
 		if v := req.Header.Values(k); len(v) > 0 {
 			t.Errorf("SaaS 旧行为不应发 %s，实际 %q", k, v)

@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"regexp"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
@@ -98,6 +100,9 @@ type Error struct {
 	Kind   ErrKind
 	Status int
 	Msg    string
+	// 顶层业务码和文案单独保留，避免从截断后的错误描述或嵌套 data 里猜测。
+	Code        int
+	businessMsg string
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
@@ -251,10 +256,6 @@ func isPromptTooLongStatus(status int) bool {
 		status == http.StatusRequestEntityTooLarge
 }
 
-// alreadyCheckinMarkers "今天已签到"关键词（上游对重复签到返回 code!=0，
-// 实测 code=10001/14001 "今天已签到"/"今日已签到"）。只对 *Error.Msg 做包含匹配，
-// 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
-var alreadyCheckinMarkers = []string{"已签到", "already"}
 var badParamsMarkerCode = `"code":11101`
 
 // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
@@ -719,10 +720,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion 桌面端版本（UA 版本段、X-IDE-Version 与 X-Client-Version），两域共用。
-	// 空 = 内置默认：国内版 5.11.3、国际版 5.11.7。
+	// 空 = 内置默认：国内版 5.13.2、国际版 5.13.4。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段与 harnessMetadata 的版本。空 = 内置默认 2.176.0（两域相同）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段与 harnessMetadata 的版本。空 = 内置默认：国内版 2.185.0、国际版 2.185.0。
 	CliVersion string
 
 	// ClientName 对话请求的归属头 X-IDE-Name / X-IDE-Type 取值。空 = "WorkBuddy"（同官方桌面端）；
@@ -787,11 +788,12 @@ type Client struct {
 	routes *routeTable
 
 	// refreshMu/refreshInFlight 同账号刷新单飞（按 UID 分桶）：同一时刻只放一个刷新在途，
-	// 其余调用等它的结果，见 RefreshToken。refresh401Fail/refresh401Saved 供收到 401 后的按需刷新
-	// 做短负缓存与落盘去重，共用 refreshMu。
+	// 其余调用等它的结果，见 RefreshToken。refresh401Fail/refresh401Guard/refresh401Saved
+	// 供收到 401 后的按需刷新做失败负缓存、新令牌防抖守卫与落盘去重，共用 refreshMu。
 	refreshMu       sync.Mutex
 	refreshInFlight map[string]*refreshFlight
 	refresh401Fail  map[string]refresh401FailEntry
+	refresh401Guard map[string]refresh401GuardEntry
 	refresh401Saved map[string]string
 }
 
@@ -1009,8 +1011,18 @@ func (c *Client) doJSONAttempt(req *http.Request, rt http.RoundTripper) jsonAtte
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return jsonAttempt{status: resp.StatusCode, raw: raw,
-			err: &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}}
+		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		var body struct {
+			Code json.Number `json:"code"`
+			Msg  string      `json:"msg"`
+		}
+		if json.Unmarshal(raw, &body) == nil {
+			if code, err := strconv.Atoi(body.Code.String()); err == nil {
+				ue.Code = code
+			}
+			ue.businessMsg = body.Msg
+		}
+		return jsonAttempt{status: resp.StatusCode, raw: raw, err: ue}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1023,7 +1035,8 @@ func (c *Client) doJSONAttempt(req *http.Request, rt http.RoundTripper) jsonAtte
 			kind = ErrClient
 		}
 		return jsonAttempt{status: resp.StatusCode, raw: raw,
-			err: &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}}
+			err: &Error{Kind: kind, Status: resp.StatusCode, Code: env.Code, businessMsg: env.Msg,
+				Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}}
 	}
 	return jsonAttempt{data: env.Data, raw: raw, status: resp.StatusCode}
 }
@@ -1033,43 +1046,90 @@ func (c *Client) doJSONAttempt(req *http.Request, rt http.RoundTripper) jsonAtte
 // refreshIOTimeout 刷新端点网络 I/O 上限（两段式锁外执行，防上游 hang 长占锁）。
 const refreshIOTimeout = 30 * time.Second
 
-// refreshTimeoutCN 国内版刷新令牌的超时（官方桌面端 8 秒；只在原超时更长时下调）；测试可调。
-var refreshTimeoutCN = 8 * time.Second
+// refreshTimeoutCN 国内版刷新令牌的超时：一次性 refreshToken 轮换在代理/跨境链路下不能过早客户端取消，
+// 否则上游已完成轮换而本地中断会失去新令牌（原 8 秒过紧，放宽至 15 秒）；测试可调。
+var refreshTimeoutCN = 15 * time.Second
 
-// refreshAccountTimeout 刷新后取账号的超时（官方桌面端 4 秒）；测试可调。
-var refreshAccountTimeout = 4 * time.Second
+// refreshAccountTimeout 刷新后只读拉取账号资料的超时（原 4 秒，放宽至 8 秒）；测试可调。
+var refreshAccountTimeout = 8 * time.Second
+
+// preSendRefreshError 标记刷新请求尚未成功写入上游连接即失败（DNS / 拨号 / TLS 握手失败）：
+// 此时一次性 refreshToken 尚未离开本机，调度层与地址层可以安全重试。
+type preSendRefreshError struct {
+	err error
+}
+
+func (e *preSendRefreshError) Error() string { return e.err.Error() }
+func (e *preSendRefreshError) Unwrap() error { return e.err }
+
+// IsSafeRefreshRetry 报告 RefreshToken 的错误是否可以安全重试而不重放已被上游消费的一次性 refreshToken：
+// 仅允许发包前传输失败（preSendRefreshError）以及刷新接口自身返回的 HTTP 429 软限流；
+// 明确排除 12153、代理 RouteError、主动取消、HTTP 5xx 及发包后的超时/断流。
+func IsSafeRefreshRetry(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || IsRouteError(err) || isSessionDead(err) {
+		return false
+	}
+	var ps *preSendRefreshError
+	if errors.As(err, &ps) {
+		return true
+	}
+	var ue *Error
+	return errors.As(err, &ue) && ue.Kind == ErrSoftRate
+}
+
+// isPreSendNetError 判断传输错误是否明确发生在请求发出之前（DNS 解析或 TCP 拨号阶段）。
+func isPreSendNetError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func isProxyDialError(err error) bool {
+	var de *proxyDialError
+	return errors.As(err, &de)
+}
 
 // refreshTokenExpiresInMax refresh 响应 expiresIn 的量级上限（10 年，纯防御值：
 // 早先实测 R-D 响应恒 5184000=60d，2026-10-20 生产实测是 2592000=30d）。超限视为上游脏数据，不写 ExpiresAt（保留旧值），
 // 防止 NeedsRefresh 永假导致 token 永不刷新反而真过期失效。
 const refreshTokenExpiresInMax = 10 * 365 * 24 * time.Hour
 
-// RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
-// 调用方负责 SaveAtomic。
+// RefreshToken 刷新 access token；成功拿到新令牌后立即写回 a 并在设了 FilePath 时原子落盘。
 //
-// 并发安全模型（单飞 + 两段式）：
+// 并发与一次性轮换安全模型（单飞 + 先落盘后核对 + 禁止重放）：
 //   - 单飞：同一账号（UID）同一时刻只放一个刷新在途，其余调用等它结束、原样复用结果，
-//     不再带着同一个刷新令牌重复打上游。官方 AuthenticationManager.scheduleRefreshSession
-//     也是这样（refreshInFlight 在途时直接复用，日志 `joined: reason=in-flight`）。上游
-//     linguo2625469 #215 报告刷新令牌用过一次再用会回 12153、整条令牌链作废，账号只能
-//     重新登录；对话前临近过期的刷新、保活、签到工具会同时刷同一个号（本仓库早先实测
-//     R-E 并发两次都成功，没复现）。
-//   - 首个调用内部仍是两段式：锁内读快照 → 锁外 I/O → 锁内校验快照一致后写回；写回前
-//     发现另一刷新已完成（两个令牌都变了）就直接采用。
+//     不再带着同一个刷新令牌重复打上游（对齐官方 AuthenticationManager.scheduleRefreshSession）。
+//   - 一次性轮换保护：上游 idsvc 对 refreshToken 执行一次性轮换与重放吊销（重复提交旧 RT 会回
+//     12153: invalid_grant: refresh token revoked 并作废整条令牌链）。因此：
+//     1) 仅当请求尚未写出到上游连接（DNS / 拨号 / TLS 握手失败）时才允许地址层换 IP 重发，
+//     请求已发出后的超时/502/503 不再重放旧 RT；
+//     2) 第一步 /v2/plugin/auth/token/refresh 只要返回新令牌，立即写回内存并原子落盘，绝不因
+//     第二步只读拉取账号（GET /v2/plugin/account）超时/报错或身份字段漂移而丢弃新 RT；
+//     3) 第二步拉取账号资料遇瞬时故障仅重试只读 GET 一次，仍失败或身份字段变化时仅记告警、
+//     保留已生效的新令牌。
 //   - 12153 兜底：凭证文件已被别的进程（网关和签到工具同时跑）刷新过时，采用文件里的
 //     令牌重试一次——进程内单飞管不到跨进程。
-//
-// 请求形状照官方 refreshSession（两个安装包，10-20 读包确认）：POST
-// /v2/plugin/auth/token/refresh，请求体 {}，头见 RefreshHeaders，另带这次刷新的根 span
-// 链路头（trace.go）。拿到新令牌后官方用新令牌取一次账号——国内版 fetchCurrentAccount
-// （GET /v2/plugin/account），国际版 getAccountSnapshot（GET /v2/plugin/accounts）——把对得上
-// 的账号合并进本地（mergeCurrentAccountDetails，见 refreshAccountCheck）。取不到账号、合并后
-// 部门全名变了（normalizeAndAssertRefreshedAuthority），或者新访问令牌和旧的一样，这次刷新都
-// 算失败，不保存新令牌。网关照做：不写回，返回普通错误（不是 12153 会话失效，调用方只记一次
-// 失败，下轮再刷）。10-20 生产实测刷新后旧访问令牌仍然可用，所以丢掉这次的新令牌不会让账号
-// 失效。官方还核对账号类型、登录域等，网关不存类型、登录域照旧换成新值（见
-// docs/official-client.md 的刷新令牌一节）。
 func (c *Client) RefreshToken(a *auth.Auth) error {
+	_, _, err := c.refreshTokenSingleFlight(a, nil, false)
+	return err
+}
+
+// RefreshTokenIfNeeded 在单飞锁内二次确认 a.NeedsRefresh(within) 后再刷新：
+// 若并发请求刚完成刷新使令牌不再临近过期，直接返回 (false, nil)，避免前后脚重复轮换。
+func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) (bool, error) {
+	if a == nil {
+		return false, nil
+	}
+	ran, _, err := c.refreshTokenSingleFlight(a, func() bool {
+		return a.NeedsRefresh(within)
+	}, false)
+	return ran, err
+}
+
+func (c *Client) refreshTokenSingleFlight(a *auth.Auth, shouldRun func() bool, arm401Guard bool) (bool, bool, error) {
 	key := refreshKey(a)
 	c.refreshMu.Lock()
 	if c.refreshInFlight == nil {
@@ -1078,7 +1138,11 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	if f, ok := c.refreshInFlight[key]; ok {
 		c.refreshMu.Unlock()
 		<-f.done
-		return f.err
+		return true, false, f.err
+	}
+	if shouldRun != nil && !shouldRun() {
+		c.refreshMu.Unlock()
+		return false, false, nil
 	}
 	f := &refreshFlight{done: make(chan struct{})}
 	c.refreshInFlight[key] = f
@@ -1090,16 +1154,76 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 		err = c.refreshTokenOnce(a)
 	}
 
-	// 先写结果再关 channel：等待者 <-f.done 之后读到的一定是最终 err。
-	f.err = err
-	close(f.done)
+	var postAT, postRT string
+	if err == nil {
+		postAT = strings.TrimSpace(a.AccessTokenValue())
+		postRT = strings.TrimSpace(a.RefreshTokenValue())
+	}
+
 	c.refreshMu.Lock()
 	delete(c.refreshInFlight, key)
 	if err == nil {
 		delete(c.refresh401Fail, key)
+		if arm401Guard && refreshAfter401RejectCooldown > 0 && postAT != "" {
+			if c.refresh401Guard == nil {
+				c.refresh401Guard = make(map[string]refresh401GuardEntry)
+			}
+			// 释放单飞锁的同时原子挂上新令牌防抖守卫（初始 rejected=false）：
+			//   - 仍拿着旧令牌的并发请求（used != postAT）可不刷新原位重发一次；
+			//   - 已经拿着该新令牌发出却仍撞 401 的请求（used == postAT）在先发重试回包前即被拦下，
+			//     消除释放单飞到 NoteRefresh401Rejected 之间的并发空窗，避免连续轮换一次性 RT。
+			// 若并发请求在第二步写回新令牌后、第三步同步账号期间已先确认 rejected=true，保留既有条目不回退。
+			if prev, ok := c.refresh401Guard[key]; !ok || prev.at != postAT || prev.rt != postRT || !time.Now().Before(prev.until) {
+				c.refresh401Guard[key] = refresh401GuardEntry{
+					at:    postAT,
+					rt:    postRT,
+					until: time.Now().Add(refreshAfter401RejectCooldown),
+				}
+			}
+		} else {
+			delete(c.refresh401Guard, key)
+		}
 	}
+	// 持锁移除 in-flight 后再写结果并关 channel，避免被唤醒方或新请求抢先再次命中刚结束的旧票据。
+	f.err = err
+	close(f.done)
 	c.refreshMu.Unlock()
-	return err
+	return true, true, err
+}
+
+func (c *Client) markRefreshSaved(key, accessToken string) {
+	if accessToken == "" {
+		return
+	}
+	c.refreshMu.Lock()
+	if c.refresh401Saved == nil {
+		c.refresh401Saved = make(map[string]string)
+	}
+	c.refresh401Saved[key] = accessToken
+	c.refreshMu.Unlock()
+}
+
+func (c *Client) clearRefreshSaved(key string) {
+	c.refreshMu.Lock()
+	delete(c.refresh401Saved, key)
+	c.refreshMu.Unlock()
+}
+
+// HasSavedRefresh 报告账号 a 当前内存中的 AccessToken 是否已在刷新流程内成功原子落盘。
+// 供上层（handler / search / keepalive）跳过重复写盘，同时保留未设 FilePath 或写盘失败时的告警路径。
+func (c *Client) HasSavedRefresh(a *auth.Auth) bool {
+	if c == nil || a == nil || a.FilePath == "" {
+		return false
+	}
+	curAT := strings.TrimSpace(a.AccessTokenValue())
+	if curAT == "" {
+		return false
+	}
+	key := refreshKey(a)
+	c.refreshMu.Lock()
+	saved := c.refresh401Saved[key] == curAT
+	c.refreshMu.Unlock()
+	return saved
 }
 
 // refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。
@@ -1114,10 +1238,43 @@ type refreshFlight struct {
 // 直接调 RefreshToken（保活、临近过期预刷新）不受此窗口限制。
 var refreshAfter401Cooldown = 30 * time.Second
 
+// refreshAfter401RejectCooldown 刷新拿到新 accessToken 后，原位重发仍返回非 12153 的
+// HTTP 401 时的防抖冷却窗口：窗口内同一 (accessToken, refreshToken) 不再反复触发
+// RefreshAfter401，避免上游持续 401 时每次请求都轮换一次性 refreshToken。
+// 重新登录换入新令牌或主动 RefreshToken 成功后立即解除。
+var refreshAfter401RejectCooldown = 60 * time.Second
+
 type refresh401FailEntry struct {
 	rt    string
 	until time.Time
 	err   error
+}
+
+type refresh401GuardEntry struct {
+	at       string
+	rt       string
+	until    time.Time
+	rejected bool
+}
+
+func authExpiresAt(a *auth.Auth) int64 {
+	if a == nil {
+		return 0
+	}
+	a.Lock()
+	defer a.Unlock()
+	return a.ExpiresAt
+}
+
+func formatExpiryTTL(exp int64, now time.Time) string {
+	if exp <= 0 {
+		return "未知"
+	}
+	d := time.Unix(exp, 0).Sub(now).Round(time.Second)
+	if d < 0 {
+		return "已过期 " + (-d).String()
+	}
+	return d.String()
 }
 
 func refreshKey(a *auth.Auth) string {
@@ -1151,6 +1308,7 @@ func bearerToken(req *http.Request) string {
 // RefreshAfter401 在出站请求撞上非 12153 的 HTTP 401 后按需刷新 accessToken（对齐官方客户端
 // OpenAI SDK auth retry 与请求框架 AuthRefreshHttpInterceptor 的 401 刷新重发语义）：
 //   - 无 RefreshToken 时返回 (false, nil)，不发请求；
+//   - 若当前令牌刚经刷新拿到但重试仍返回 401（NoteRefresh401Rejected），在防抖窗口内直接返回 (false, nil)；
 //   - 若并发请求已完成刷新（当前 AccessToken 与本次 401 所用的 usedToken 不同），直接返回 (true, nil)；
 //   - 同一 RefreshToken 刚在 refreshAfter401Cooldown 内按需刷新失败过时，直接复用上次错误；
 //   - 刷新成功且设了 FilePath 时原子落盘（同新 token 多路并发唤醒只落盘一次），返回 (true, nil)。
@@ -1163,12 +1321,35 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 		return false, nil
 	}
 	used := strings.TrimSpace(usedToken)
-	if cur := strings.TrimSpace(a.AccessTokenValue()); cur != "" && used != "" && cur != used {
-		return true, nil
-	}
+	curBefore := strings.TrimSpace(a.AccessTokenValue())
 	key := refreshKey(a)
 	now := time.Now()
+	cooldown := refreshAfter401RejectCooldown
 	c.refreshMu.Lock()
+	if guard, ok := c.refresh401Guard[key]; ok {
+		if guard.at == curBefore && guard.rt == rtBefore && now.Before(guard.until) {
+			if guard.rejected {
+				c.refreshMu.Unlock()
+				return false, nil
+			}
+			// 刚经按需刷新签发的新令牌已经发出却又收到 401（used == curBefore 或未传 usedToken）：
+			// 不必等先发请求重试回包，当场升级为已确认拒绝并拦截重复刷新。
+			if used == "" || curBefore == used {
+				guard.rejected = true
+				c.refresh401Guard[key] = guard
+				c.refreshMu.Unlock()
+				log.Printf("WARN: [upstream] refresh_after_401 acct=%s: 刷新后新令牌再次返回 401（%s 内不再重复按需刷新，避免连续轮换 refreshToken）",
+					logfmt.Label(a.UID, a.Nickname), cooldown)
+				return false, nil
+			}
+		} else {
+			delete(c.refresh401Guard, key)
+		}
+	}
+	if curBefore != "" && used != "" && curBefore != used {
+		c.refreshMu.Unlock()
+		return true, nil
+	}
 	if fail, ok := c.refresh401Fail[key]; ok {
 		if fail.rt == rtBefore && now.Before(fail.until) {
 			c.refreshMu.Unlock()
@@ -1178,7 +1359,12 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 	}
 	c.refreshMu.Unlock()
 
-	if err := c.RefreshToken(a); err != nil {
+	expBefore := authExpiresAt(a)
+	ran, leader, err := c.refreshTokenSingleFlight(a, func() bool {
+		cur := strings.TrimSpace(a.AccessTokenValue())
+		return cur == "" || used == "" || cur == used
+	}, true)
+	if err != nil {
 		if refreshAfter401Cooldown > 0 {
 			c.refreshMu.Lock()
 			if c.refresh401Fail == nil {
@@ -1193,7 +1379,27 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 			}
 			c.refreshMu.Unlock()
 		}
+		if leader {
+			if refreshAfter401Cooldown > 0 {
+				log.Printf("WARN: [upstream] refresh_after_401 acct=%s: 收到 401 后按需刷新失败（%s 内同刷新令牌不再重试）: %v",
+					logfmt.Label(a.UID, a.Nickname), refreshAfter401Cooldown, err)
+			} else {
+				log.Printf("WARN: [upstream] refresh_after_401 acct=%s: 收到 401 后按需刷新失败: %v",
+					logfmt.Label(a.UID, a.Nickname), err)
+			}
+		}
 		return false, err
+	}
+	if !ran {
+		curAT := strings.TrimSpace(a.AccessTokenValue())
+		curRT := strings.TrimSpace(a.RefreshTokenValue())
+		c.refreshMu.Lock()
+		if guard, ok := c.refresh401Guard[key]; ok && guard.at == curAT && guard.rt == curRT && time.Now().Before(guard.until) && guard.rejected {
+			c.refreshMu.Unlock()
+			return false, nil
+		}
+		c.refreshMu.Unlock()
+		return true, nil
 	}
 
 	curAT := strings.TrimSpace(a.AccessTokenValue())
@@ -1218,7 +1424,75 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 			log.Printf("ERR: [upstream] refresh_after_401 acct=%s: save auth failed: %v", logfmt.Label(a.UID, a.Nickname), serr)
 		}
 	}
+	if leader {
+		log.Printf("INFO: [upstream] refresh_after_401 acct=%s: 收到 401 后按需刷新成功（原过期剩余=%s，新过期剩余=%s）",
+			logfmt.Label(a.UID, a.Nickname), formatExpiryTTL(expBefore, now), formatExpiryTTL(authExpiresAt(a), time.Now()))
+	} else if used != "" && curAT == used {
+		// 并发请求拿到刷新中已写回的新令牌发出仍撞 401，等完单飞发现令牌相同：直接记拒绝不再重发。
+		c.NoteRefresh401Rejected(a, used, "concurrent_401")
+		return false, nil
+	}
 	return true, nil
+}
+
+// NoteRefresh401Rejected 记录一次「刚刷新拿到新 accessToken 后，原位重发仍返回非 12153 的 401」：
+// 在 refreshAfter401RejectCooldown 内抑制同一 (accessToken, refreshToken) 再次触发 RefreshAfter401，
+// 并输出一条 WARN 日志帮助排查（窗口内并发重复命中不刷屏，也不顺延到期时间）。
+func (c *Client) NoteRefresh401Rejected(a *auth.Auth, rejectedToken, source string) {
+	if c == nil || a == nil {
+		return
+	}
+	curAT := strings.TrimSpace(a.AccessTokenValue())
+	curRT := strings.TrimSpace(a.RefreshTokenValue())
+	tok := strings.TrimSpace(rejectedToken)
+	if tok == "" {
+		tok = curAT
+	}
+	// 期间令牌已被重新登录或新一轮刷新替换时，不再把旧令牌的 401 记到新令牌上。
+	if tok == "" || curAT == "" || tok != curAT {
+		return
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "unknown"
+	}
+	key := refreshKey(a)
+	now := time.Now()
+	cooldown := refreshAfter401RejectCooldown
+
+	alreadyRejected := false
+	if cooldown > 0 {
+		c.refreshMu.Lock()
+		if prev, ok := c.refresh401Guard[key]; ok && prev.at == tok && prev.rt == curRT && now.Before(prev.until) {
+			if prev.rejected {
+				alreadyRejected = true
+			} else {
+				prev.rejected = true
+				c.refresh401Guard[key] = prev
+			}
+		} else {
+			if c.refresh401Guard == nil {
+				c.refresh401Guard = make(map[string]refresh401GuardEntry)
+			}
+			c.refresh401Guard[key] = refresh401GuardEntry{
+				at:       tok,
+				rt:       curRT,
+				until:    now.Add(cooldown),
+				rejected: true,
+			}
+		}
+		c.refreshMu.Unlock()
+	}
+	if alreadyRejected {
+		return
+	}
+	if cooldown > 0 {
+		log.Printf("WARN: [upstream] refresh_after_401 acct=%s source=%s: 刷新后原位重发仍返回 401（%s 内不再重复按需刷新，避免连续轮换 refreshToken）",
+			logfmt.Label(a.UID, a.Nickname), source, cooldown)
+	} else {
+		log.Printf("WARN: [upstream] refresh_after_401 acct=%s source=%s: 刷新后原位重发仍返回 401",
+			logfmt.Label(a.UID, a.Nickname), source)
+	}
 }
 
 // isSessionDead 判定错误是否为上游 12153（会话 / RT 失效）。
@@ -1247,6 +1521,10 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 	if disk.RefreshToken == a.RefreshToken {
 		return false
 	}
+	// 单调性守卫：若内存与磁盘都有明确到期时间且磁盘更早，说明磁盘是此前写盘失败遗留的旧凭证，绝不倒退回旧 RT。
+	if a.ExpiresAt > 0 && disk.ExpiresAt > 0 && disk.ExpiresAt < a.ExpiresAt {
+		return false
+	}
 	a.AccessToken = disk.AccessToken
 	a.RefreshToken = disk.RefreshToken
 	if disk.ExpiresAt > 0 {
@@ -1266,11 +1544,12 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		return fmt.Errorf("no refreshToken")
 	}
 
-	endpoint := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
-	// 超时：国内版照官方每次尝试各自限时（刷新 8 秒、刷新后取账号 4 秒，换 IP 重发时重新
-	// 计时，见 refreshTokenCall 与 refreshAccountCheck）；国际版官方没有设，整个刷新（含取
-	// 账号）仍以 refreshIOTimeout 兜底。
-	cn := !c.globalOn(a)
+	base := c.chatBase(a)
+	global := c.globalOn(a)
+	endpoint := base + "/v2/plugin/auth/token/refresh"
+	// 超时：国内版每次尝试各自限时（刷新 15 秒、刷新后取账号 8 秒，换 IP 重发时重新计时，
+	// 见 refreshTokenCall 与 refreshAccountCheck）；国际版官方没有设，整个刷新（含取账号）仍以 refreshIOTimeout 兜底。
+	cn := !global
 	ctx := context.Background()
 	if !cn {
 		var cancel context.CancelFunc
@@ -1301,22 +1580,25 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		TokenType:          a.TokenType,
 	}
 	a.Unlock()
+	if global {
+		_, _ = auth.BackfillRealmFor(&hdrSnapshot, "global")
+	}
 	c.RefreshHeaders(req, &hdrSnapshot)
 	tr := newDaemonTrace()
 	tr.setRoot(req)
 
-	// 网络 I/O（锁外，国内版 8s / 国际版 30s 上限）。国内版失败时按地址层换 IP 重发。
+	// 网络 I/O（锁外，国内版 15s / 国际版 30s 上限）。仅在请求未写出（DNS/拨号/TLS 失败）时按地址层换 IP 重发。
 	res := c.refreshTokenCall(req, cn)
 	data := res.data
 	if res.err != nil {
 		return res.err
 	}
 	var tok struct {
-		AccessToken  string  `json:"accessToken"`
-		RefreshToken string  `json:"refreshToken"`
-		ExpiresIn    int64   `json:"expiresIn"`
-		Domain       *string `json:"domain"`
-		TokenType    *string `json:"tokenType"`
+		AccessToken  string          `json:"accessToken"`
+		RefreshToken string          `json:"refreshToken"`
+		ExpiresIn    json.RawMessage `json:"expiresIn"`
+		Domain       *string         `json:"domain"`
+		TokenType    *string         `json:"tokenType"`
 	}
 	jsonData := data
 	// data 缺失（或为 null）时看顶层（官方 refresh 响应的兼容口径）。
@@ -1324,95 +1606,217 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		jsonData = res.raw
 	}
 	if err := json.Unmarshal(jsonData, &tok); err != nil || tok.AccessToken == "" {
+		if tok.RefreshToken != "" && tok.RefreshToken != rtSnapshot {
+			c.persistRotatedRefreshToken(a, atBefore, rtSnapshot, tok.RefreshToken)
+		}
 		return fmt.Errorf("refresh_failed: no accessToken in response — re-login required")
 	}
 	if tok.AccessToken == atBefore {
+		if tok.RefreshToken != "" && tok.RefreshToken != rtSnapshot {
+			c.persistRotatedRefreshToken(a, atBefore, rtSnapshot, tok.RefreshToken)
+		}
 		return fmt.Errorf("refresh_failed: refresh did not produce a new access token")
 	}
-	// 用新令牌取账号（官方 refreshSession 的第二步），通过了才写回。
+
+	// 第 2 段（锁内）：第一步刷新已成功，上游已消费 rtSnapshot 并签发新令牌，立即写回令牌三元组并原子落盘，
+	// 避免后续只读拉取账号超时/失败或字段变动导致丢失新 refreshToken、下次重放旧 RT 触发 12153 吊销。
+	// Domain 与 TokenType 留到第三步身份核对无漂移后再与账号资料一并写回，防止漂移时半更新本地身份或翻转未回填凭证的 Realm。
+	if !c.commitRefreshedTokens(a, atBefore, rtSnapshot, tok.AccessToken, tok.RefreshToken, parseRefreshExpiresIn(tok.ExpiresIn)) {
+		return nil
+	}
+
+	// 第 3 段：用新令牌只读拉取账号并合并资料（瞬时错误仅重试只读 GET 一次；仍失败或身份字段变化时
+	// 记 WARN 日志但保留已落盘的新令牌，不再把本次刷新判失败）。
 	checkAuth := auth.Auth{
 		AccessToken:        tok.AccessToken,
-		RefreshToken:       rtSnapshot,
+		RefreshToken:       tok.RefreshToken,
 		Domain:             hdrSnapshot.Domain,
 		UID:                hdrSnapshot.UID,
 		EnterpriseID:       hdrSnapshot.EnterpriseID,
+		Nickname:           hdrSnapshot.Nickname,
+		DeviceToken:        hdrSnapshot.DeviceToken,
 		DepartmentFullName: hdrSnapshot.DepartmentFullName,
+		DepartmentSet:      hdrSnapshot.DepartmentSet,
+		AccountType:        hdrSnapshot.AccountType,
+		OneIDAccountID:     hdrSnapshot.OneIDAccountID,
+		IDP:                hdrSnapshot.IDP,
+		TokenType:          hdrSnapshot.TokenType,
+	}
+	if checkAuth.RefreshToken == "" {
+		checkAuth.RefreshToken = rtSnapshot
 	}
 	if tok.Domain != nil && *tok.Domain != "" {
 		checkAuth.Domain = *tok.Domain
 	}
-	accounts, err := c.refreshAccountCheck(ctx, c.chatBase(a), c.globalOn(a), &checkAuth, tr)
+	if global {
+		_, _ = auth.BackfillRealmFor(&checkAuth, "global")
+	}
+	accounts, err := c.refreshAccountCheckWithRetry(ctx, base, global, &checkAuth, tr)
 	if err != nil {
-		return err
+		log.Printf("WARN: [upstream] refresh acct=%s: 新令牌已保存，刷新后同步账号信息失败（忽略本次资料同步）: %v",
+			logfmt.Label(a.UID, a.Nickname), err)
+		return nil
 	}
 	// 官方 mergeCurrentAccountDetails 合并账号，normalizeAndAssertRefreshedAuthority 核对身份。
 	merged := mergeRefreshedAccount(&hdrSnapshot, matchRefreshedAccount(accounts, &hdrSnapshot))
-	if !refreshIdentityKept(&hdrSnapshot, merged, tok.TokenType, tok.Domain) {
-		return fmt.Errorf("refresh_failed: refresh changed authority context")
-	}
-
-	// 第 2 段（锁内）：校验快照一致后写回。
-	a.Lock()
-	defer a.Unlock()
-	// 写回守卫是 AND 语义：锁外期间另一刷新已完成 → 两 token 必同时变化（实测 R-D：
-	// refresh 响应 accessToken/refreshToken 总是一起 rotate，写回也同时写两个），AND
-	// 即「并发刷新已完成」判据；AND 与 OR 在真实形态下等价。唯 OR 会额外放弃的
-	// 「只有单 token 变化」（如手工只改 auth 文件一个字段）不构成放弃条件——本次
-	// 结果覆盖手工编辑。
-	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
-		// 锁外期间另一 goroutine 已完成刷新：新 token 已生效，本次结果不必再写
-		// （实测 R-E：服务端无 rotation 撤销，并发双刷新拿到的两个新 token 都有效，
-		// 后写覆盖先写二者等价可用；提前返回避免无意义覆盖与 ExpiresAt 抖动）。
+	if diffs := refreshIdentityDiff(&hdrSnapshot, merged, tok.TokenType, tok.Domain); len(diffs) > 0 {
+		log.Printf("WARN: [upstream] refresh acct=%s: 刷新后身份字段变化（%s），仍保留新令牌以防旧 refreshToken 重放吊销",
+			logfmt.Label(a.UID, a.Nickname), strings.Join(diffs, ", "))
 		return nil
 	}
-	a.AccessToken = tok.AccessToken
-	if tok.RefreshToken != "" {
-		a.RefreshToken = tok.RefreshToken
+	a.Lock()
+	changed := false
+	curAT := ""
+	if a.AccessToken == tok.AccessToken {
+		if tok.Domain != nil && *tok.Domain != "" && a.Domain != *tok.Domain {
+			a.Domain = *tok.Domain
+			changed = true
+		}
+		if tok.TokenType != nil && !optStrEqual(a.TokenType, tok.TokenType) {
+			cp := *tok.TokenType
+			a.TokenType = &cp
+			changed = true
+		}
+		if merged.applyTo(a) {
+			changed = true
+		}
+		curAT = strings.TrimSpace(a.AccessToken)
 	}
-	if tok.Domain != nil && *tok.Domain != "" {
-		a.Domain = *tok.Domain
-	}
-	if tok.TokenType != nil {
-		a.TokenType = tok.TokenType
-	}
-	merged.applyTo(a)
-	// preserveExpiry：响应缺 expiresIn 时保留旧过期时间，避免刷新风暴。
-	// 实测 R-D 响应恒带 expiresIn=5184000（60d）——缺省分支仅为防御，保留旧值
-	// 避免过期判定漂移。同理，超过 10 年的 expiresIn 按脏值处理保留旧值：
-	// 实测 JWT exp-iat 与 expiresIn 严格自洽（R-F），超量级值只会是上游脏数据，
-	// 照写会把 ExpiresAt 推到荒谬未来 → NeedsRefresh 永假 → token 永不刷新
-	// 反而真过期失效。
-	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
-		a.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	a.Unlock()
+	if changed && a.FilePath != "" {
+		if serr := a.SaveAtomic(); serr != nil {
+			c.clearRefreshSaved(refreshKey(a))
+			log.Printf("ERR: [upstream] refresh acct=%s: 同步账号资料写盘失败: %v", logfmt.Label(a.UID, a.Nickname), serr)
+		} else {
+			c.markRefreshSaved(refreshKey(a), curAT)
+		}
 	}
 	return nil
 }
 
-// refreshTokenCall 发刷新请求；国内版失败时按地址层换 IP 重发（规格 §5）。换 IP 只认
-// HTTP 408/502/503、没有 HTTP 状态的传输错误（含 DNS 失败），以及 200 但 accessToken
-// 不是非空字符串（data 缺失时看顶层）；请求头、请求体原样重发。不换入口。
+// parseRefreshExpiresIn 宽容解析 refresh 响应的 expiresIn（支持整数、浮点数或数字字符串）；
+// 缺失、null 或格式异常统一返回 0（触发 preserveExpiry 保留旧到期时间，绝不因非关键字段格式异常丢弃新令牌）。
+func parseRefreshExpiresIn(raw json.RawMessage) int64 {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return 0
+	}
+	var n int64
+	if json.Unmarshal(raw, &n) == nil {
+		return n
+	}
+	var f float64
+	if json.Unmarshal(raw, &f) == nil {
+		return int64(f)
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			return parsed
+		}
+	}
+	return 0
+}
+
+// persistRotatedRefreshToken 在响应异常（缺新 accessToken 或与旧相同）但上游已下发新 refreshToken 时，
+// 仍把轮换后的 refreshToken 写回并落盘，避免旧 RT 重放吊销整条令牌链。
+func (c *Client) persistRotatedRefreshToken(a *auth.Auth, atBefore, rtSnapshot, newRT string) {
+	a.Lock()
+	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
+		a.Unlock()
+		return
+	}
+	a.RefreshToken = newRT
+	a.Unlock()
+	log.Printf("WARN: [upstream] refresh acct=%s: 刷新响应异常但已返回新 refreshToken，已保存新 refreshToken 防止重放吊销",
+		logfmt.Label(a.UID, a.Nickname))
+	if a.FilePath != "" {
+		if serr := a.SaveAtomic(); serr != nil {
+			log.Printf("ERR: [upstream] refresh acct=%s: 保存轮换后 refreshToken 失败: %v", logfmt.Label(a.UID, a.Nickname), serr)
+		}
+	}
+}
+
+// commitRefreshedTokens 校验快照一致后把第一步换回的新令牌三元组写入 a，并在设了 FilePath 时立即原子落盘。
+// 返回 false 表示锁外期间已有其他刷新写回更新过的双令牌。
+func (c *Client) commitRefreshedTokens(a *auth.Auth, atBefore, rtSnapshot, newAT, newRT string, expiresIn int64) bool {
+	a.Lock()
+	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
+		a.Unlock()
+		return false
+	}
+	a.AccessToken = newAT
+	if newRT != "" {
+		a.RefreshToken = newRT
+	}
+	// preserveExpiry：响应缺 expiresIn 或超 10 年量级上限时保留旧值，防脏数据推远过期时间。
+	if expiresIn > 0 && time.Duration(expiresIn)*time.Second < refreshTokenExpiresInMax {
+		a.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
+	}
+	a.Unlock()
+	if a.FilePath != "" {
+		if serr := a.SaveAtomic(); serr != nil {
+			c.clearRefreshSaved(refreshKey(a))
+			log.Printf("ERR: [upstream] refresh acct=%s: 新令牌写盘失败（重启后可能触发旧 refreshToken 重放失效）: %v",
+				logfmt.Label(a.UID, a.Nickname), serr)
+		} else {
+			c.markRefreshSaved(refreshKey(a), strings.TrimSpace(newAT))
+		}
+	}
+	return true
+}
+
+// refreshTokenCall 发刷新请求；国内版仅在请求尚未写出到上游连接（DNS / 拨号 / TLS 握手失败）时
+// 按地址层换 IP 重发。请求一旦写出，遇到 408/502/503、读超时或异常 200 绝不重发，
+// 避免重放已被上游 idsvc 消费的一次性 refreshToken 导致整条令牌链被吊销（12153）。
 func (c *Client) refreshTokenCall(req *http.Request, allowAddr bool) jsonAttempt {
-	// 国内版每次尝试各自限时 refreshTimeoutCN（官方每次重发都是新请求，超时重新算）。
-	attempt := func(r *http.Request, rt http.RoundTripper) jsonAttempt {
+	// 国内版每次尝试各自限时 refreshTimeoutCN（换 IP 重发时重新计时）。
+	attempt := func(r *http.Request, rt http.RoundTripper) (jsonAttempt, bool) {
 		if allowAddr {
 			ctx, cancel := context.WithTimeout(r.Context(), refreshTimeoutCN)
 			defer cancel() // doJSONAttempt 读完响应体才返回
 			r = r.WithContext(ctx)
 		}
-		return c.doJSONAttempt(r, rt)
+		var getConn, gotConn, wrote atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) {
+				// 每次进 getConn 重置 gotConn：生产使用自定义 DialTLSContext（uTLS）不触发 ConnectStart，
+				// 且连接池取到半死空闲连接后若在零字节写出前内部重拨号，需清除上一轮残留的 gotConn=true。
+				getConn.Store(true)
+				gotConn.Store(false)
+			},
+			GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wrote.Store(true)
+				}
+			},
+		}
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		res := c.doJSONAttempt(r, rt)
+		preSend := res.err != nil && res.status == 0 &&
+			!errors.Is(res.err, context.Canceled) && !IsRouteError(res.err) && !isProxyDialError(res.err) &&
+			!wrote.Load() && ((getConn.Load() && !gotConn.Load()) || isPreSendNetError(res.err))
+		return res, preSend
 	}
-	res := attempt(req, nil)
+	res, preSend := attempt(req, nil)
 	if !allowAddr {
+		if preSend {
+			res.err = &preSendRefreshError{err: res.err}
+		}
 		return res
 	}
 	host := req.URL.Hostname()
 	if !c.addrLayerOn() || !failoverTrustedHost(host) {
+		if preSend {
+			res.err = &preSendRefreshError{err: res.err}
+		}
 		return res
 	}
 	var slot *addrSlot
 	pinned := ""
 	for {
-		if !refreshAttemptRetryable(res) {
+		if !preSend {
 			if pinned != "" && res.err == nil {
 				c.noteAddrSuccess(host, pinned)
 			}
@@ -1420,53 +1824,40 @@ func (c *Client) refreshTokenCall(req *http.Request, allowAddr bool) jsonAttempt
 		}
 		next := c.nextAddrSlot(req.Context(), slot, host)
 		if next == nil {
+			res.err = &preSendRefreshError{err: res.err}
 			return res
 		}
 		slot = next
 		pinned = slot.current()
 		retryReq, err := retryRequest(req)
 		if err != nil {
+			res.err = &preSendRefreshError{err: res.err}
 			return res
 		}
-		res = attempt(retryReq, c.PinIP(pinned))
+		res, preSend = attempt(retryReq, c.PinIP(pinned))
 	}
 }
 
-// refreshAttemptRetryable 报告这次刷新失败是否换 IP。
-func refreshAttemptRetryable(res jsonAttempt) bool {
-	if res.err == nil {
-		return refreshAccessToken(res.data, res.raw) == ""
+// refreshAccountCheckWithRetry 刷新后只读拉取账号资料：遇瞬时 429/5xx/网络/超时最多补打 1 次只读 GET，
+// 绝不重发 /token/refresh。
+func (c *Client) refreshAccountCheckWithRetry(ctx context.Context, base string, global bool, a *auth.Auth, tr daemonTrace) ([]refreshAccountJSON, error) {
+	accounts, err := c.refreshAccountCheck(ctx, base, global, a, tr)
+	if err == nil || !isTransientAccountCheckErr(err) || ctx.Err() != nil {
+		return accounts, err
 	}
-	if res.parseFailed {
-		// 200 但不是合法信封：data 不是非空字符串，按「可重试的无效响应」处理。
-		return true
-	}
-	var ue *Error
-	if errors.As(res.err, &ue) {
-		switch ue.Status {
-		case http.StatusRequestTimeout, http.StatusBadGateway, http.StatusServiceUnavailable:
-			return true
-		}
+	return c.refreshAccountCheck(ctx, base, global, a, tr)
+}
+
+func isTransientAccountCheckErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || IsRouteError(err) || isSessionDead(err) {
 		return false
 	}
-	// 没有 HTTP 状态的传输错误（含 DNS 失败与超时）；调用方取消、号的线路问题（route.go）不算。
-	return res.status == 0 && !errors.Is(res.err, context.Canceled) && !IsRouteError(res.err)
-}
-
-// refreshAccessToken 取响应里的 accessToken：data.accessToken；data 缺失（或为 null）
-// 时看顶层。
-func refreshAccessToken(data, raw []byte) string {
-	src := data
-	if len(bytes.TrimSpace(data)) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		src = raw
+	var ue *Error
+	if errors.As(err, &ue) {
+		return ue.Kind == ErrSoftRate || ue.Kind == ErrServer
 	}
-	var tok struct {
-		AccessToken string `json:"accessToken"`
-	}
-	if err := json.Unmarshal(src, &tok); err != nil {
-		return ""
-	}
-	return tok.AccessToken
+	var ne net.Error
+	return errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // retryRequest 复制一个请求用于重发：请求头原样（含同一个 X-Request-ID），请求体
@@ -1647,6 +2038,12 @@ func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string
 	resp, err := doDecoded(hc, req)
 	if err != nil {
 		cancel()
+		if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
+			// 调用方（客户端或前端反代）已取消请求，并非上游连接故障：不按 ERR 误报，
+			// 也不清空共享空闲连接池（避免连累其他并发请求）。
+			log.Printf("WARN: [upstream] chat_stream acct=%s: request canceled by caller: %v", logfmt.Label(a.UID, a.Nickname), err)
+			return chatOnceResult{err: err}
+		}
 		log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
 		// 传输层失败 → 清空所用 Transport 的空闲连接（连接层加固）：失败连接可能仍
 		// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
@@ -1972,9 +2369,13 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	if IsRefreshable401(status, string(raw)) {
 		if ok, rerr := c.RefreshAfter401(a, usedToken); ok {
-			status, raw, _, err = doOnce()
+			var retryToken string
+			status, raw, retryToken, err = doOnce()
 			if err != nil {
 				return nil, err
+			}
+			if IsRefreshable401(status, string(raw)) {
+				c.NoteRefresh401Rejected(a, retryToken, "enterprise_models")
 			}
 		} else if rerr != nil {
 			log.Printf("WARN: [upstream] enterprise_models refresh after 401 acct=%s: %v", logfmt.Label(a.UID, a.Nickname), rerr)
@@ -2484,7 +2885,10 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth) (map[string]ModelInfo, erro
 	}
 	if IsRefreshable401(last.status, string(last.raw)) {
 		if ok, rerr := c.RefreshAfter401(a, last.usedToken); ok {
-			out, _, err = c.fetchV3ConfigModelMapOnce(a)
+			out, last, err = c.fetchV3ConfigModelMapOnce(a)
+			if err != nil && IsRefreshable401(last.status, string(last.raw)) {
+				c.NoteRefresh401Rejected(a, last.usedToken, "v3_config")
+			}
 			return out, err
 		} else if rerr != nil {
 			log.Printf("WARN: [upstream] v3_config refresh after 401 acct=%s: %v", logfmt.Label(a.UID, a.Nickname), rerr)
@@ -2871,7 +3275,7 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 	}
 	now := time.Now()
 	var earliestDay string // 最早一批的北京时间日期：同一天到期的合成一批，和面板「检查」一致
-	for _, p := range packs {
+	for _, p := range activeResourcePackages(packs, summary) {
 		_, left := p.capacity()
 		r := credits(left)
 		if r <= 0 {
@@ -2903,10 +3307,13 @@ func (c *Client) UserResourceDetailedWithExpiry(a *auth.Auth, soon time.Duration
 	remain, total = credits(sumLeft), credits(sumSize)
 	expiring = min(expiring, remain)
 	earliestRemaining = min(earliestRemaining, remain)
+	if earliestRemaining == 0 {
+		earliestAt = time.Time{}
+	}
 	return remain, total, expiring, earliestAt, earliestRemaining, nil
 }
 
-// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
+// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方用 IsAlreadyCheckin 区分。
 // 照官方先查签到状态：活动没开就不签，今天已签过就直接返回「今天已签到」，不再多发一次签到。
 // 状态查不到时照常签到，免得一次抖动让账号整天漏签。偶发上游 5xx（code 10000）做有界重试
 // （见 retryBillingTransient）；「已签到」等业务错误不重试。
@@ -2918,15 +3325,15 @@ func (c *Client) DailyCheckin(a *auth.Auth) error {
 		return e
 	})
 	var st struct {
-		Active         bool `json:"active"`
-		TodayCheckedIn bool `json:"today_checked_in"`
+		Active         *bool `json:"active"`
+		TodayCheckedIn bool  `json:"today_checked_in"`
 	}
 	if err == nil && json.Unmarshal(data, &st) == nil {
-		if !st.Active {
+		if st.Active != nil && !*st.Active {
 			return &Error{Kind: ErrClient, Status: http.StatusOK, Msg: "签到活动未开启"}
 		}
 		if st.TodayCheckedIn {
-			return &Error{Kind: ErrClient, Status: http.StatusOK, Msg: "今天已签到（签到状态）"}
+			return &Error{Kind: ErrClient, Status: http.StatusOK, Code: 1001, Msg: "今天已签到（签到状态）"}
 		}
 	}
 	err = c.retryBillingTransient(func() error {
@@ -2937,29 +3344,64 @@ func (c *Client) DailyCheckin(a *auth.Auth) error {
 	if err != nil {
 		return err
 	}
-	// 这次签到得的积分：官方 checkin() 取 data.credit，没有按 0。签到本身已经成功，读不出来只记一行。
+	// 这次签到得的积分：官方 checkin() 读 data.credit，5.12.5 起国际版/新版亦可能返回 daily_credit + bonus_credit。
+	// 签到本身已经成功，读不出来只记一行。
 	var res struct {
-		Credit int64 `json:"credit"`
+		Credit      int64 `json:"credit"`
+		DailyCredit int64 `json:"daily_credit"`
+		BonusCredit int64 `json:"bonus_credit"`
 	}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &res); err != nil {
 			log.Printf("WARN: [upstream] checkin acct=%s: 签到成功，读不出得了多少积分：%v", logfmt.Label(a.UID, a.Nickname), err)
 		}
 	}
-	c.noteEarning(a, EarnCheckin, "", res.Credit)
+	earned := res.Credit
+	if earned == 0 && (res.DailyCredit > 0 || res.BonusCredit > 0) {
+		earned = res.DailyCredit + res.BonusCredit
+	}
+	c.noteEarning(a, EarnCheckin, "", earned)
 	return nil
 }
 
 // IsAlreadyCheckin 报告 err 是否表示"今天已签到"（上游幂等拒绝重复签到）。
 // 只认带分类的 *Error（业务 code 或 HTTP 错误）：网络层/解析层错误不得当作幂等成功，
 // 否则停机补签遇到抖动会误记为 already，账号当天实际未签到却被判定正常。
+// 5.12.5 的 1001 表示已领取。旧版 10001、14001 另有其他含义，只认明确的已签文案。
 func IsAlreadyCheckin(err error) bool {
 	var ue *Error
 	if !errors.As(err, &ue) {
 		return false
 	}
-	for _, m := range alreadyCheckinMarkers {
-		if strings.Contains(ue.Msg, m) || strings.Contains(strings.ToLower(ue.Msg), strings.ToLower(m)) {
+	switch ue.Code {
+	case 1001:
+		return true
+	case 0, 10001, 14001:
+		msg := ue.businessMsg
+		if msg == "" {
+			msg = ue.Msg
+		}
+		return isAlreadyCheckinMsg(msg)
+	}
+	return false
+}
+
+// isAlreadyCheckinMsg 识别句首明确的已签文案，兼容上游追加的后续提示（如 "今天已签到，请明天再来"），
+// 仅接受紧跟标点、括号或常见语气词的边界，避免把 "未签到，已签到人数为 0"、"已签到失败"、
+// "已签到 0 人" 或 "already checked in count is 0" 误判为幂等成功。
+func isAlreadyCheckinMsg(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	for _, prefix := range []string{"今天已签到", "今日已签到", "已签到", "already checked in today", "already checked in"} {
+		rest, ok := strings.CutPrefix(lower, prefix)
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return true
+		}
+		r, _ := utf8.DecodeRuneInString(rest)
+		if strings.ContainsRune(",.;:!~()，。；：！、～（）了啦", r) {
 			return true
 		}
 	}

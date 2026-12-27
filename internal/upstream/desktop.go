@@ -64,14 +64,14 @@ const (
 // 不受 user_agent 覆盖影响（同以前）。
 func (c *Client) desktopUA(a *auth.Auth) string { return c.defaultDaemonUA(a) }
 
-// 两域桌面端（macOS arm64）安装包 cli/product.json 的 commit 与 date（毫秒）：国内版 5.11.3、国际版
-// 5.11.7。上报事件按账号所在的域取：任务中心只对国内版个人号开放，每日活跃上报两域都发。配了
+// 两域桌面端（macOS arm64）安装包 cli/product.json 的 commit 与 date（毫秒）：国内版 5.13.2、国际版
+// 5.13.4。上报事件按账号所在的域取：任务中心只对国内版个人号开放，每日活跃上报两域都发。配了
 // client_version 时版本号跟着变，这两项不变。
 const (
-	desktopCommitCN          = "ecace0f7028166695994300182295329b8b95449"
-	desktopReleaseDateCN     = int64(1794501984587) // 2026-11-12T16:46:24.587Z
-	desktopCommitGlobal      = "525fde106956c7265f8b4d8d93aadd139915588b"
-	desktopReleaseDateGlobal = int64(1795618208997) // 2026-11-25T14:50:08.997Z
+	desktopCommitCN          = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c"
+	desktopReleaseDateCN     = int64(1797425937652) // 2026-12-16T12:58:57.652Z
+	desktopCommitGlobal      = "82cc282b2b5e822760b39059de5cc49f834915c5"
+	desktopReleaseDateGlobal = int64(1798102203497) // 2026-12-24T08:50:03.497Z
 )
 
 // desktopBuild 账号所在域的桌面端 commit 与发布时间。
@@ -241,7 +241,11 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	usedToken, err := doOnce()
 	if IsRefreshableError(err) {
 		if ok, rerr := c.RefreshAfter401(a, usedToken); ok {
-			_, err = doOnce()
+			retryToken, rerr2 := doOnce()
+			err = rerr2
+			if IsRefreshableError(err) {
+				c.NoteRefresh401Rejected(a, retryToken, "desktop_report")
+			}
 			return err
 		} else if isSessionDead(rerr) {
 			return rerr

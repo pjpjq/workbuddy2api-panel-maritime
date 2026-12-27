@@ -5,6 +5,7 @@
 package upstream
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -332,6 +333,20 @@ func TestChatStreamGlobalAndErrors(t *testing.T) {
 		}
 		if rt.closed != 1 {
 			t.Errorf("CloseIdleConnections 调用 %d 次，应为 1", rt.closed)
+		}
+	})
+
+	t.Run("调用方取消不清空闲池", func(t *testing.T) {
+		rt := &ctxCancelClosingRT{}
+		c := &Client{HTTP: &http.Client{Transport: rt}, ChatBaseCN: upBase}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, _, err := c.ChatStreamContext(ctx, upAuth(), body, "", ChatMeta{})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err=%v，应为 context.Canceled", err)
+		}
+		if rt.closed != 0 {
+			t.Errorf("调用方取消不应清空共享空闲连接池：CloseIdleConnections 调用 %d 次", rt.closed)
 		}
 	})
 
@@ -801,6 +816,7 @@ func TestPackageExpiryByType(t *testing.T) {
 		{"国内版 gift 看刷新时间", "TCACA_code_006_DbXS0lrypC", both, "2026-11-01", true, false},
 		{"国际版 gift 是一次性的", "TCACA_code_006_DbXS0lrypC", both, "2026-11-20", false, true},
 		{"国际版体验包照样看刷新时间", "TCACA_code_039_KRcQj7wUat", both, "2026-11-01", true, true},
+		{"国际版签到奖励包 053 是一次性的", "TCACA_code_053_E7ena9i4Ov", `"CycleEndTime":"2026-12-31 23:59:59","DeductionEndTime":1798732799000`, "2026-12-31", false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -842,3 +858,14 @@ func TestTruncate(t *testing.T) {
 		t.Errorf("超长 = %q", got)
 	}
 }
+
+type ctxCancelClosingRT struct{ closed int }
+
+func (r *ctxCancelClosingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("unexpected")
+}
+
+func (r *ctxCancelClosingRT) CloseIdleConnections() { r.closed++ }

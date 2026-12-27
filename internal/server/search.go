@@ -124,14 +124,44 @@ func searchPenalized(kind upstream.ErrKind) bool {
 	return false
 }
 
+// pickSearchCandidate 从预解析候选链或模型路由候选中挑选第一个支持网关联网搜索的 WorkBuddy 候选（兼顾 GlobalEnabled 与密钥权限）。
+func (h *Handler) pickSearchCandidate(ctx context.Context, model string) (string, bool) {
+	cands := routedCandidatesFrom(ctx)
+	if len(cands) == 0 {
+		if routed, ok := h.routeModels(ctx, model); ok && len(routed) > 0 {
+			cands = routed
+		} else {
+			cands = []string{model}
+		}
+	}
+	for _, cand := range cands {
+		resolved, target, _ := h.targetModel(ctx, cand)
+		if target == "workbuddy:global" && !h.cfg.GlobalEnabled {
+			continue
+		}
+		if target == "" {
+			if h.targetAllowed(ctx, "workbuddy:cn", nil, false) || (h.cfg.GlobalEnabled && h.targetAllowed(ctx, "workbuddy:global", nil, false)) {
+				return resolved, true
+			}
+			continue
+		}
+		if targets.WorkBuddy(target) && h.targetAllowed(ctx, target, nil, false) {
+			return resolved, true
+		}
+	}
+	return "", false
+}
+
 // runSearch 换着号搜一次（规则见文件头）。st 记下用了哪个号、试了几次，交给请求记录和流水行。
 func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model string, meta upstream.ChatMeta, st *chatStat) (*upstream.SearchOutcome, *searchFailure) {
-	model, _ = h.routeModel(ctx, model)
-	resolved, target, _ := h.targetModel(ctx, model)
-	if target != "" && (!targets.WorkBuddy(target) || !h.targetAllowed(ctx, target, nil, false)) {
+	picked, ok := h.pickSearchCandidate(ctx, model)
+	if !ok {
 		return nil, &searchFailure{status: 400, code: "search_not_supported", msg: "该上游不提供网关联网搜索"}
 	}
-	model = resolved
+	if h.cfg.Pool == nil || h.cfg.Upstream == nil {
+		return nil, h.searchGaveUp(nil, &slotWait{})
+	}
+	model = picked
 	tried, _ := h.keyScope(ctx) // 客户端密钥绑了分组时只用组里的号
 	realm, cnFirst := h.searchRealm(model, tried)
 	var lastErr error
@@ -174,7 +204,8 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 		}
 		refreshed := false
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+			didRefresh, err := h.cfg.Upstream.RefreshTokenIfNeeded(acct, h.cfg.RefreshSkew)
+			if err != nil {
 				h.cfg.Pool.Release(acct.UID)
 				lastErr = err
 				var ue *upstream.Error
@@ -188,10 +219,14 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 				}
 				continue
 			}
-			refreshed = true
-			h.cfg.Pool.ClearSessionDead(acct.UID)
-			if err := acct.SaveAtomic(); err != nil {
-				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
+			if didRefresh {
+				refreshed = true
+				h.cfg.Pool.ClearSessionDead(acct.UID)
+				if !h.cfg.Upstream.HasSavedRefresh(acct) {
+					if err := acct.SaveAtomic(); err != nil {
+						log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
+					}
+				}
 			}
 		}
 		if !h.workbuddyAccountAllowed(ctx, acct.UID, "") {
@@ -204,14 +239,19 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 		if !refreshed && ctx.Err() == nil && upstream.IsRefreshableError(err) && strings.TrimSpace(acct.RefreshTokenValue()) != "" {
 			if ok, rerr := h.cfg.Upstream.RefreshAfter401(acct, usedToken); ok {
 				h.cfg.Pool.ClearSessionDead(acct.UID)
+				retryToken := acct.AccessTokenValue()
 				st.attempts++
 				out, err = h.cfg.Upstream.Search(ctx, acct, q, meta)
+				if ctx.Err() == nil && upstream.IsRefreshableError(err) {
+					h.cfg.Upstream.NoteRefresh401Rejected(acct, retryToken, "search")
+				}
 			} else if rerr != nil {
 				var rue *upstream.Error
 				if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
 					h.cfg.Pool.Release(acct.UID)
 					lastErr = rerr
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					log.Printf("WARN: [server] search refresh after 401 acct=%s: 刷新返回 12153，已禁用账号并换号", logfmt.Label(acct.UID, acct.Nickname))
 					if !rotateBackoff(i, ctx) {
 						break
 					}
@@ -219,6 +259,8 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 				}
 				log.Printf("WARN: [server] search refresh after 401 acct=%s: %v", logfmt.Label(acct.UID, acct.Nickname), rerr)
 			}
+		} else if refreshed && ctx.Err() == nil && upstream.IsRefreshableError(err) {
+			h.cfg.Upstream.NoteRefresh401Rejected(acct, usedToken, "search")
 		}
 		h.cfg.Pool.Release(acct.UID)
 		if err == nil {

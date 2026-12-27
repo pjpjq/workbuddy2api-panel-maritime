@@ -7,6 +7,7 @@ package upstream
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,32 @@ var errEmptyStream = errors.New("upstream stream contained no valid data events"
 // 在流式路径把空流记为失败观测（HTTP 头已发出只能 200，但日志/状态应收敛到
 // upstream_parse 同语义），与客户端断连类错误区分。
 func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) }
+
+// errOrphanMarkupStream 上游只吐出无配对开始标签的孤立 DSML 闭合标记，剥离后整条流
+// 既无可见正文也无任何 tool_calls：流尾补写 error 帧并返回本哨兵，供 handler 记为
+// stream_error 观测，避免客户端静默以空回复完成回合。
+var errOrphanMarkupStream = errors.New("upstream stream contained only orphan native tool call closing tags")
+
+// IsOrphanMarkupError 报告错误是否为「仅含孤立 DSML 闭合标记的残缺流」。
+func IsOrphanMarkupError(err error) bool { return errors.Is(err, errOrphanMarkupStream) }
+
+// StreamInterruptedError 上游 SSE 流中途读失败（不是写客户端失败）：空闲看门狗
+// 到点掐流（读错误链里带 ErrIdleWatchdog）、上游连接被对端重置等。此时若客户端
+// 请求 ctx 仍然完好（客户端还在等），不能当成「客户端断开」处理。
+//
+// StreamHint 在客户端还在且已写出过任何响应字节时补发截断终态（若上游尚未发出
+// finish_reason 或 error 帧则补 finish_reason=length，并补 [DONE]，成功后置
+// TerminalWritten=true）；还没写出任何字节时 Wrote=false，调用方仍可回普通 JSON
+// 错误；客户端已走（请求 ctx 已取消）不补终态。
+type StreamInterruptedError struct {
+	Err             error // 底层读错误（空闲看门狗触发时 errors.Is(err, ErrIdleWatchdog) 为真）
+	Frames          int   // 中断前已成功透传的有效帧数
+	Wrote           bool  // 中断前是否已向客户端写出过任何响应字节
+	TerminalWritten bool  // 是否已成功补发流式终态
+}
+
+func (e *StreamInterruptedError) Error() string { return e.Err.Error() }
+func (e *StreamInterruptedError) Unwrap() error { return e.Err }
 
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
@@ -433,19 +460,8 @@ func normalizeFrame(obj map[string]any) map[string]any {
 				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
 					delta["tool_calls"] = tcs
 				}
-				if fc, ok := d["function_call"]; ok && fc != nil {
-					// 空占位 function_call（name/arguments 全空）视为噪声剔除
-					keep := false
-					if fcm, ok2 := fc.(map[string]any); ok2 {
-						n, _ := fcm["name"].(string)
-						a, _ := fcm["arguments"].(string)
-						keep = n != "" || a != ""
-					} else {
-						keep = true
-					}
-					if keep {
-						delta["function_call"] = fc
-					}
+				if hasFunctionCall(d) {
+					delta["function_call"] = d["function_call"]
 				}
 			}
 			nc["delta"] = delta
@@ -490,6 +506,13 @@ type streamOptions struct {
 	onErrorFrame func(payload string)
 	onToolCallID func(id string)
 	markup       *MarkupRepair
+	requestCtx   context.Context // 客户端请求 ctx：读失败时据此判断客户端是否还在
+}
+
+// WithRequestContext 传入客户端请求的 ctx（r.Context()）。上游读失败时用它判断
+// 客户端是否还在：已取消（客户端走了 / 请求被取消）就不补发截断终态，没取消就补。
+func WithRequestContext(ctx context.Context) StreamOption {
+	return func(o *streamOptions) { o.requestCtx = ctx }
 }
 
 // WithMarkupRepair 注册「模型原生工具调用标记」修复器（见 dsml.go）。
@@ -554,13 +577,29 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	repair := o.markup
 	synthIdx := 0
 	maxToolIdx := -1
+	sawToolCall := false
 	toolFinishSent := false
+	var deferredTail []map[string]any
+
+	// wrote 是否已向客户端写出过任何字节：读失败时据此判断响应是否已提交（没写过
+	// 还能回普通 JSON 错误；写过只能补发 SSE 终态）。
+	// pendingSep 透传非 data 行（如注释行、event 行）后尚未结束的事件分隔符：
+	// 追加合成终态前先补齐，避免终态被吞进未换行的注释行或挂在上一条 event 下。
+	// finishSent / sawErrorFrame 记上游是否已经给出终态；lastModel/lastCreated 供
+	// 合成截断终态沿用同流字段。
+	wrote := false
+	pendingSep := ""
+	finishSent := false
+	sawErrorFrame := false
+	var lastModel, lastCreated any
 
 	// writeSSE 原样写出一帧并 flush。
 	writeSSE := func(payload string) error {
 		if _, werr := io.WriteString(w, "data: "+payload+"\n\n"); werr != nil {
 			return werr
 		}
+		wrote = true
+		pendingSep = ""
 		if fl != nil {
 			fl.Flush()
 		}
@@ -606,6 +645,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 					continue
 				}
 				tcs, _ := d["tool_calls"].([]any)
+				if len(tcs) > 0 {
+					sawToolCall = true
+				}
+				if hasFunctionCall(d) {
+					sawToolCall = true
+				}
 				for _, tci := range tcs {
 					tc, _ := tci.(map[string]any)
 					if tc == nil {
@@ -624,9 +669,23 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		raw, err := json.Marshal(normalizeFrame(obj))
 		if err != nil {
-			return writeSSE(fallback)
+			if werr := writeSSE(fallback); werr != nil {
+				return werr
+			}
+		} else if werr := writeSSE(string(raw)); werr != nil {
+			return werr
 		}
-		return writeSSE(string(raw))
+		// 写出成功后再记收尾状态：finish_reason 已送达客户端 → 读失败时不再补 length。
+		if hasFinishReason(obj) {
+			finishSent = true
+		}
+		if v, ok := obj["model"]; ok && v != nil {
+			lastModel = v
+		}
+		if v, ok := obj["created"]; ok && v != nil {
+			lastCreated = v
+		}
+		return nil
 	}
 
 	// repairFrame 在透传前跑标记修复，并把一帧展开成「可能多帧」：正文帧（标记被摘掉
@@ -637,7 +696,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			return []map[string]any{obj}
 		}
 		chs, ok := obj["choices"].([]any)
-		if !ok {
+		if !ok || len(chs) == 0 {
+			if !sawToolCall && synthIdx == 0 && repair.OrphanOnly() {
+				deferredTail = append(deferredTail, obj)
+				return nil
+			}
 			return []map[string]any{obj}
 		}
 		var calls []MarkupCall
@@ -649,6 +712,12 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			d, ok := c["delta"].(map[string]any)
 			if !ok {
 				continue
+			}
+			if tcs, _ := d["tool_calls"].([]any); len(tcs) > 0 {
+				sawToolCall = true
+			}
+			if hasFunctionCall(d) {
+				sawToolCall = true
 			}
 			txt, ok := d["content"].(string)
 			if !ok || txt == "" {
@@ -667,6 +736,19 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			// tool_calls，客户端据此知道「回合以工具调用结束」而不是「模型只说了话」。
 			if synthIdx > 0 && rewriteFinishReason(obj, "tool_calls") {
 				toolFinishSent = true
+			} else if !sawToolCall && synthIdx == 0 && repair.OrphanOnly() {
+				// 已剥离孤立闭合标记且尚无可见正文或工具调用：暂扣 stop 收尾帧与后续纯 usage 尾帧，
+				// 避免提前触发下游协议（如 Anthropic trailing usage → message_stop）的正常完成事件。
+				if held, hasDelta := holdStopReason(obj); held != nil {
+					if !hasDelta {
+						if obj["usage"] != nil {
+							deferredTail = append(deferredTail, obj)
+						}
+						deferredTail = append(deferredTail, held)
+						return nil
+					}
+					deferredTail = append(deferredTail, held)
+				}
 			}
 			return []map[string]any{obj}
 		}
@@ -714,6 +796,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			if werr := writeRaw(payload); werr != nil {
 				return 0, werr
 			}
+			sawErrorFrame = true
 			return 1, nil
 		}
 		for _, ch := range repairFrame(obj) {
@@ -722,6 +805,68 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			}
 		}
 		return 1, nil
+	}
+
+	// flushPendingSep 在写出合成 SSE 帧前补齐上一条透传行缺失的换行/空行边界，
+	// 保证合成帧始终是独立、可解析的 SSE 事件。
+	flushPendingSep := func() error {
+		if pendingSep == "" {
+			return nil
+		}
+		if _, werr := io.WriteString(w, pendingSep); werr != nil {
+			return werr
+		}
+		pendingSep = ""
+		return nil
+	}
+
+	// finishInterrupted 上游读失败（非 EOF）的收尾。上游断流不是客户端断开：
+	// 客户端还在（请求 ctx 未取消）且已经写出过响应字节时，补齐事件边界并写
+	// [DONE]（若上游尚未发过 finish_reason 或 error 帧，先补一帧 finish_reason=length），
+	// 让客户端知道回答被截断而不是正常结束或继续干等；还没写出过任何字节就不补
+	// （调用方还能回普通 JSON 错误）；客户端已走（请求 ctx 已取消）也不补。
+	finishInterrupted := func(readErr error, frames int) error {
+		se := &StreamInterruptedError{Err: readErr, Frames: frames, Wrote: wrote}
+		if !wrote || (o.requestCtx != nil && o.requestCtx.Err() != nil) {
+			return se
+		}
+		if werr := flushPendingSep(); werr != nil {
+			return se
+		}
+		// 标记修复暂存的尾巴先原样回吐（与 EOF 收尾同口径，绝不吞字节）。
+		if repair != nil && repair.Enabled() {
+			if tail := repair.Flush(); tail != "" {
+				if werr := writeChunk(map[string]any{
+					"object": "chat.completion.chunk",
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{"content": tail},
+					}},
+				}, ""); werr != nil {
+					return se
+				}
+			}
+		}
+		if !finishSent && !sawErrorFrame {
+			src := map[string]any{}
+			if lastModel != nil {
+				src["model"] = lastModel
+			}
+			if lastCreated != nil {
+				src["created"] = lastCreated
+			}
+			if werr := writeChunk(finishOnlyFrame(src, "length"), ""); werr != nil {
+				return se
+			}
+		}
+		if _, werr := io.WriteString(w, "data: [DONE]\n\n"); werr != nil {
+			return se
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		se.TerminalWritten = true
+		return se
 	}
 
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -746,6 +891,12 @@ readLoop:
 			if _, werr := io.WriteString(w, line); werr != nil {
 				return werr
 			}
+			wrote = true
+			if strings.HasSuffix(line, "\n") {
+				pendingSep = "\n"
+			} else {
+				pendingSep = "\n\n"
+			}
 			if fl != nil {
 				fl.Flush()
 			}
@@ -755,12 +906,16 @@ readLoop:
 			if err == io.EOF {
 				break
 			}
-			return err
+			return finishInterrupted(err, validFrames)
 		}
+	}
+	if werr := flushPendingSep(); werr != nil {
+		return werr
 	}
 	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
 	// 的块连起始标记一起交还）；若本流还原过调用、但上游从未给出收尾帧，补一帧
 	// finish_reason: tool_calls，保证客户端不会把「工具调用回合」读成「模型只说了话」。
+	orphanOnly := false
 	if repair.Enabled() {
 		if tail := repair.Flush(); tail != "" {
 			tailObj := map[string]any{
@@ -775,17 +930,25 @@ readLoop:
 			}
 			validFrames++
 		}
+		orphanOnly = !sawToolCall && synthIdx == 0 && repair.OrphanOnly()
+		if !orphanOnly {
+			for _, df := range deferredTail {
+				if werr := writeChunk(df, ""); werr != nil {
+					return werr
+				}
+			}
+		}
 		if synthIdx > 0 && !toolFinishSent {
 			if werr := writeChunk(finishOnlyFrame(map[string]any{}, "tool_calls"), ""); werr != nil {
 				return werr
 			}
 		}
 	}
-	// 空流（0 有效帧）：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
+	// 残缺孤立闭合标记流 / 空流：先写一帧 error（绕过 normalizeFrame 原样保留 error 字段），
 	// 再补 [DONE] 保证客户端能正常收尾，并返回非 nil error 供调用方记录。
-	// 网关本地空流兜底帧走 hintFn=nil 的直写路径：该形态未覆盖（不编造 hint），
-	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
-	if validFrames == 0 {
+	if orphanOnly {
+		_ = writeSSE(`{"error":{"message":"upstream returned orphan native tool call closing tag(s) without call body","type":"upstream_error","code":"upstream_parse"}}`)
+	} else if validFrames == 0 {
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
 	}
 	// 保证恰好写一个 [DONE]（上游漏发时兜底补上）。
@@ -794,6 +957,9 @@ readLoop:
 	}
 	if fl != nil {
 		fl.Flush()
+	}
+	if orphanOnly {
+		return errOrphanMarkupStream
 	}
 	if validFrames == 0 {
 		return errEmptyStream
@@ -848,6 +1014,19 @@ func takeFinishReason(obj map[string]any) string {
 		delete(c, "finish_reason")
 	}
 	return fr
+}
+
+// hasFinishReason 报告 chunk 的 choices 里有没有非空 finish_reason。
+func hasFinishReason(obj map[string]any) bool {
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		if c, ok := ci.(map[string]any); ok {
+			if fr, ok := c["finish_reason"].(string); ok && strings.TrimSpace(fr) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // rewriteFinishReason 把 choice 上「已有且为 stop」的 finish_reason 改写成 want。
@@ -906,4 +1085,63 @@ func finishOnlyFrame(src map[string]any, finish string) map[string]any {
 		}
 	}
 	return frame
+}
+
+// hasFunctionCall 报告 delta.function_call 是否存在且非空占位噪声（name/arguments 至少一个非空）。
+func hasFunctionCall(d map[string]any) bool {
+	fc, exists := d["function_call"]
+	if !exists || fc == nil {
+		return false
+	}
+	fcm, ok := fc.(map[string]any)
+	if !ok {
+		return true
+	}
+	n, _ := fcm["name"].(string)
+	a, _ := fcm["arguments"].(string)
+	return n != "" || a != ""
+}
+
+// holdStopReason 当 choices 含 finish_reason == "stop" 时将其摘除并返回构造好的收尾帧；
+// hasDelta 报告摘除后 choices 内是否仍含非空有效 delta 或其他 finish_reason。
+func holdStopReason(obj map[string]any) (held map[string]any, hasDelta bool) {
+	hasStop := false
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		if v, _ := c["finish_reason"].(string); v == "stop" {
+			hasStop = true
+			break
+		}
+	}
+	if !hasStop {
+		return nil, false
+	}
+	fr := takeFinishReason(obj)
+	held = finishOnlyFrame(obj, fr)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		if v, _ := c["finish_reason"].(string); v != "" {
+			return held, true
+		}
+		d, _ := c["delta"].(map[string]any)
+		for _, k := range []string{"role", "content", "reasoning_content", "refusal"} {
+			if v, _ := d[k].(string); v != "" {
+				return held, true
+			}
+		}
+		if tcs, _ := d["tool_calls"].([]any); len(tcs) > 0 {
+			return held, true
+		}
+		if hasFunctionCall(d) {
+			return held, true
+		}
+	}
+	return held, false
 }

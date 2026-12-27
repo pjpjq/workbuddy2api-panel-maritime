@@ -8,6 +8,7 @@
 - [503「all accounts are busy」是什么](#503all-accounts-are-busy是什么)
 - [请求被上游内容审核拦截](#请求被上游内容审核拦截)
 - [大上下文请求报 read body: i/o timeout](#大上下文请求报-read-body-io-timeout)
+- [长回答（SSE 流）中途被切断、日志出现 context canceled](#长回答sse-流中途被切断日志出现-context-canceled)
 - [账号被禁用了怎么恢复](#账号被禁用了怎么恢复)
 - [多个账号共用一个 IP，怎么一次只用一个](#多个账号共用一个-ip怎么一次只用一个)
 - [官网积分记录的「使用端」显示什么](#官网积分记录的使用端显示什么)
@@ -79,6 +80,14 @@ Claude Code、Codex 等客户端的系统提示词里有固定模板句，可能
 
 入站请求体上传超过了 `server.read_timeout`（默认 300 秒），常见于经过多层反代转发的大请求。调大这个值（`0` = 不限制）后重启。网关本身不限制请求体大小。
 
+## 长回答（SSE 流）中途被切断、日志出现 context canceled
+
+先看是谁先断的。网关给聊天流出站请求派生的上游 ctx 在空闲超时到点（`upstream.idle_timeout_seconds`，默认 `300` 秒无数据）时才取消，只影响这一个上游请求；客户端请求的 ctx 只有客户端自己（或它前面的反向代理）断开才会取消。
+
+- **日志写 `upstream stream interrupted ... idle_watchdog=true`**：上游静默超过 `idle_timeout_seconds`，网关掐断该流。已写出过响应字节且客户端还在时，流尾会补发截断终态（上游未给过 `finish_reason` 或 `error` 帧时补 `finish_reason: "length"`）与 `[DONE]`（见[网关与选号 · 流式输出](gateway.md#流式输出)），请求记录记 `stream_error`。长上下文复杂推理确实可能长时间无输出，可适当调大 `upstream.idle_timeout_seconds`。
+- **日志写 `request canceled by caller`、`rotate backoff aborted: ctx cancelled`，或请求记录为 `interrupted`（499）**：请求的 ctx 已取消，是客户端那一侧先断开了，不是网关超时，也不会因此惩罚健康账号。常见原因是 Nginx / 1Panel 等反向代理的 `proxy_read_timeout` / `proxy_send_timeout` 还是默认的 60 秒，在网关之前切断了连接。把这两个值调到不低于 `upstream.idle_timeout_seconds`（建议 `300s` 或以上，并保持关闭 `proxy_buffering`），客户端自己的请求超时 / 空闲超时也要不低于网关侧。
+- **日志写 `upstream_timeout`（503）**：请求还没写出首字节或非流式聚合途中的上游停滞 / 超时，不会换号也不会罚号，稍后重试即可。
+
 ## 账号被禁用了怎么恢复
 
 - session 连续 3 次失效会被自动禁用，原因写在面板账号状态与 `/status` 的 `disabled_reason` 里。
@@ -92,4 +101,4 @@ Claude Code、Codex 等客户端的系统提示词里有固定模板句，可能
 
 ## 官网积分记录的「使用端」显示什么
 
-官网按出站请求的 User-Agent 归因。默认 UA 按账号所在域对齐官方桌面端：国内版 `WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0`，国际版 `WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`；需要时可用 `upstream.user_agent` 整体覆盖，或用 `upstream.client_version` / `upstream.cli_version` 只改版本号。改完需要重启。
+官网按出站请求的 User-Agent 归因。默认 UA 按账号所在域对齐官方桌面端：国内版 `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`，国际版 `WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0`；需要时可用 `upstream.user_agent` 整体覆盖，或用 `upstream.client_version` / `upstream.cli_version` 只改版本号。改完需要重启。
