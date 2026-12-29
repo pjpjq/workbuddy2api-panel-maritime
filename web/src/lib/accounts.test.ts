@@ -4,8 +4,8 @@
 
 import { describe, expect, it } from 'vitest'
 import {
-  accountHealth, accountName, activeRateLimits, batchParam, batchSummary, blockedLabel, cardSortKey, checkinNotice, creditPercent, creditsText, cstDay, filterAccounts, groupLine, isFrozen,
-  livenessModels, livenessSummary, MAX_PRIORITY, MIN_PRIORITY, namesOf, NO_GROUP, normalizeRaccoonCredentialInput, normalizeTraeDeviceIdInput, notesOf, parseCardSort, poolCredits,
+  accountHealth, accountName, activeRateLimits, batchLivenessModels, batchParam, batchSummary, blockedLabel, cardSortKey, checkinNotice, creditPercent, creditsText, cstDay, filterAccounts, groupLine, isFrozen, isSessionExpired,
+  livenessModels, livenessSummary, MANUAL_DISABLE_REASON, MAX_PRIORITY, MIN_PRIORITY, namesOf, NO_GROUP, normalizeRaccoonCredentialInput, normalizeTraeDeviceIdInput, notesOf, parseCardSort, poolCredits,
   providerCheckinDoneToday, providerCheckinSummary, raccoonMobileRewardDone, rateLimitInfo, relabel, sortAccounts, summarizeAccountStates, summarizeWorkBuddyByRealm,
   supportsProviderCheckin, supportsRaccoonMobileReward,
 } from './accounts'
@@ -311,6 +311,36 @@ describe('livenessModels', () => {
   })
 })
 
+describe('batchLivenessModels', () => {
+  const catalog: Model[] = [
+    { id: 'cn:hy4.1-flash' },
+    { id: 'cn:deepseek-v4.1-flash' },
+    { id: 'cn:claude-ent', enterprise_only: true },
+    { id: 'global:deepseek-v4.1-flash' },
+    { id: 'global:gpt-5' },
+  ]
+  it('单域账号只列该域可用模型并过滤渠道禁用与隐藏模型', () => {
+    const ctx = { channelBlocked: ['cn:hy4.1-flash'], hidden: new Set<string>() }
+    expect(batchLivenessModels(catalog, [{ realm: 'cn' }, { realm: 'cn', enterprise: true }], ctx)).toEqual([
+      { id: 'deepseek-v4.1-flash', realms: ['cn'] },
+      { id: 'claude-ent', realms: ['cn'] },
+    ])
+  })
+  it('国内外混选时按裸模型名去重并标注各自覆盖的域', () => {
+    expect(batchLivenessModels(catalog, [{ realm: 'cn' }, { realm: 'global' }])).toEqual([
+      { id: 'hy4.1-flash', realms: ['cn'] },
+      { id: 'deepseek-v4.1-flash', realms: ['cn', 'global'] },
+      { id: 'gpt-5', realms: ['global'] },
+    ])
+  })
+  it('账号列表为空时回落到全部 WorkBuddy 域目录（仍遵守隐藏和渠道禁用）', () => {
+    const ctx = { channelBlocked: ['global:gpt-*'], hidden: new Set(['cn:hy4.1-flash']) }
+    expect(batchLivenessModels(catalog, [], ctx)).toEqual([
+      { id: 'deepseek-v4.1-flash', realms: ['cn', 'global'] },
+    ])
+  })
+})
+
 describe('batchParam', () => {
   it('要先填参数的批量操作', () => {
     expect(batchParam('block_models')).toBe('models')
@@ -318,6 +348,8 @@ describe('batchParam', () => {
     expect(batchParam('join_group')).toBe('group')
     expect(batchParam('leave_group')).toBe('group')
     expect(batchParam('priority')).toBe('priority')
+    expect(batchParam('credit_floor')).toBe('credit_floor')
+    expect(batchParam('sticky_limit')).toBe('sticky_limit')
     expect(batchParam('pause')).toBeNull()
   })
 })
@@ -471,5 +503,15 @@ describe('负优先级、优先级排序与分域统计 / 分页辅助', () => {
     expect(adaptivePoolPollMs(10, 5000)).toBe(5000)
     expect(adaptivePoolPollMs(50, 5000)).toBe(15_000)
     expect(adaptivePoolPollMs(200, 5000)).toBe(30_000)
+  })
+
+  it('仅会话彻底失效导致的禁用判定为需重新登录', () => {
+    expect(isSessionExpired({ disabled: true, disabled_reason: '12153 session dead' })).toBe(true)
+    expect(isSessionExpired({ disabled: true, disabled_reason: 'refresh session dead' })).toBe(true)
+    expect(isSessionExpired({ disabled: true, disabled_reason: 'other', session_revoked: { reason: 'session_revoked' } })).toBe(true)
+    expect(isSessionExpired({ disabled: false, disabled_reason: 'other', session_revoked: { reason: 'session_revoked' } })).toBe(false)
+    expect(isSessionExpired({ disabled: true, disabled_reason: MANUAL_DISABLE_REASON })).toBe(false)
+    expect(isSessionExpired({ disabled: true, disabled_reason: 'account restricted by upstream (11140 request illegal)' })).toBe(false)
+    expect(isSessionExpired({ disabled: false, disabled_reason: '12153 session dead' })).toBe(false)
   })
 })

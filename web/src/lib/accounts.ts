@@ -368,6 +368,55 @@ export function livenessModels(
     .map((m) => m.id.slice(prefix.length))
 }
 
+/** 与后端 pool.ManualDisableReason 一致：面板人工禁用写的原因（全部测活跳过这类号） */
+export const MANUAL_DISABLE_REASON = 'manual disable (panel)'
+
+/** 会话彻底失效的禁用原因：这类账号在行上直接给「重新登录」而非「解冻」 */
+export const SESSION_DEAD_REASONS = new Set(['12153 session dead', 'refresh session dead'])
+
+/** 账号是否因登录态失效而禁用（应引导原账号重新登录，而非仅点解冻） */
+export function isSessionExpired(a: Pick<Account, 'disabled' | 'disabled_reason' | 'session_revoked'>): boolean {
+  return !!a.disabled && (SESSION_DEAD_REASONS.has(a.disabled_reason ?? '') || !!a.session_revoked)
+}
+
+export interface BatchLivenessOption {
+  id: string
+  realms: ('cn' | 'global')[]
+}
+
+/**
+ * 批量／全部测活弹窗里可选的模型：合并目标账号各自可用的测活模型（去重并保持目录顺序），
+ * 同时记录该模型覆盖的域（cn / global），供国内外混选时提示仅单域可用的模型。
+ * accounts 为空时回落到全部 WorkBuddy 域目录（仍过滤渠道禁用与隐藏模型）。
+ */
+export function batchLivenessModels(
+  models: Model[],
+  accounts: readonly Pick<Account, 'realm' | 'enterprise' | 'groups' | 'blocked_models'>[],
+  ctx?: ModelBlockContext,
+): BatchLivenessOption[] {
+  const targets = accounts.length > 0 ? accounts : [{ realm: 'cn' }, { realm: 'global' }]
+  const byId = new Map<string, Set<'cn' | 'global'>>()
+  for (const a of targets) {
+    const realm: 'cn' | 'global' = a.realm === 'global' ? 'global' : 'cn'
+    for (const id of livenessModels(models, a, ctx)) {
+      let set = byId.get(id)
+      if (!set) {
+        set = new Set()
+        byId.set(id, set)
+      }
+      set.add(realm)
+    }
+  }
+  const out: BatchLivenessOption[] = []
+  for (const [id, set] of byId) {
+    const realms: ('cn' | 'global')[] = []
+    if (set.has('cn')) realms.push('cn')
+    if (set.has('global')) realms.push('global')
+    out.push({ id, realms })
+  }
+  return out
+}
+
 export interface ProviderBlockableAccount {
   groups?: readonly string[]
   blocked_models?: readonly string[]
@@ -418,9 +467,9 @@ export function groupLine(a: Pick<Account, 'groups' | 'priority'>, nameOf: (id: 
 export const MIN_PRIORITY = -99
 export const MAX_PRIORITY = 99
 
-/** 账号表多选后的批量操作（POST /panel/api/accounts/batch），菜单按这个顺序列；checkin 仅平台账号批量支持 */
+/** 账号表多选后的批量操作（POST /panel/api/accounts/batch），菜单按这个顺序列；checkin 仅平台账号批量支持，credit_floor / sticky_limit 仅 WorkBuddy 账号支持 */
 export type BatchAction =
-  | 'checkin' | 'liveness' | 'pause' | 'resume' | 'join_group' | 'leave_group' | 'priority' | 'block_models' | 'unblock_models' | 'revive' | 'disable' | 'remove'
+  | 'checkin' | 'liveness' | 'pause' | 'resume' | 'join_group' | 'leave_group' | 'priority' | 'credit_floor' | 'sticky_limit' | 'block_models' | 'unblock_models' | 'revive' | 'disable' | 'remove'
 
 /** 北京时间自然日 YYYY-MM-DD，与网关签到日切一致 */
 export function cstDay(nowMs: number): string {
@@ -531,11 +580,13 @@ export function providerCheckinSummary(c: ProviderCheckinStatus): string {
   return `签到失败：${c.message || '未知错误'}`
 }
 
-/** 要先填参数的批量操作：模型名（加、删不接的模型）、分组（加进、退出）、优先级 */
-export function batchParam(action: BatchAction): 'models' | 'group' | 'priority' | null {
+/** 要先填参数的批量操作：模型名（加、删不接的模型）、分组（加进、退出）、优先级、保底积分、粘性会话上限 */
+export function batchParam(action: BatchAction): 'models' | 'group' | 'priority' | 'credit_floor' | 'sticky_limit' | null {
   if (action === 'block_models' || action === 'unblock_models') return 'models'
   if (action === 'join_group' || action === 'leave_group') return 'group'
-  return action === 'priority' ? 'priority' : null
+  if (action === 'priority') return 'priority'
+  if (action === 'credit_floor') return 'credit_floor'
+  return action === 'sticky_limit' ? 'sticky_limit' : null
 }
 
 export const BATCH_ACTIONS: { id: BatchAction; label: string }[] = [
@@ -545,6 +596,8 @@ export const BATCH_ACTIONS: { id: BatchAction; label: string }[] = [
   { id: 'join_group', label: '加进分组' },
   { id: 'leave_group', label: '退出分组' },
   { id: 'priority', label: '设优先级' },
+  { id: 'credit_floor', label: '设保底积分' },
+  { id: 'sticky_limit', label: '设粘性会话上限' },
   { id: 'block_models', label: '加不接的模型' },
   { id: 'unblock_models', label: '删不接的模型' },
   { id: 'revive', label: '解冻' },

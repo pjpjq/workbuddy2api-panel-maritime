@@ -5,13 +5,13 @@
 import type { ReactNode } from 'react'
 import { Ellipsis } from '@gravity-ui/icons'
 import { Button, Dropdown, Label, Separator, Tooltip } from '@heroui/react'
-import { isFrozen, type Health } from '../../lib/accounts'
+import { isFrozen, isSessionExpired, type Health } from '../../lib/accounts'
 import type { Account } from '../../lib/types'
 import type { AccountAction } from './useAccountActions'
 
 /**
  * 账号操作按钮组：
- * - 表格（nowrap）：仅内联保留「恢复类动作（解冻/恢复选号）+ 测活」，其余收纳进「更多 ···」下拉菜单，
+ * - 表格（nowrap）：单行展示恢复动作和测活，登录失效时优先重新登录，解冻移入更多操作，其余收纳进「更多 ···」下拉菜单，
  *   彻底解决 1440px 宽屏下右侧操作列被裁切的问题，并隔离高危「移除」。
  * - 卡片（compact）：常用运维按钮（签到/余额/任务/测活 + 恢复）平铺，低频与破坏性操作（暂停选号/禁用/移除）
  *   收纳到右侧「更多 ···」菜单，避免与主按钮视觉打架或误点移除。
@@ -29,6 +29,7 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
   busy: string | null
   run: (a: Account, action: AccountAction) => void
 }) {
+  const expired = isSessionExpired(a)
   const frozen = isFrozen(health)
   const canCheckin = !a.enterprise
   const canGrowthTasks = !a.enterprise && a.realm !== 'global'
@@ -51,10 +52,12 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
     </Button>
   )
 
+  const emphasis = { variant: 'secondary', className: 'bg-accent-soft text-accent-soft-foreground' } as const
+  const loginButton = btn('relogin', '重新登录', expired ? emphasis : {})
   const recoveryBtn = frozen
-    ? btn('revive', '解冻', { variant: 'secondary', className: 'bg-accent-soft text-accent-soft-foreground' })
+    ? btn('revive', '解冻', expired ? {} : emphasis)
     : a.paused
-      ? btn('resume', '恢复选号', { variant: 'secondary', className: 'bg-accent-soft text-accent-soft-foreground' })
+      ? btn('resume', '恢复选号', emphasis)
       : null
 
   const moreMenu = (includeQuick: boolean) => (
@@ -70,6 +73,8 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
       </Button>
       <Dropdown.Popover placement="bottom end">
         <Dropdown.Menu onAction={(k) => run(a, k as AccountAction)}>
+          {nowrap && expired && frozen ? <Dropdown.Item id="revive" textValue="解冻"><Label>解冻</Label></Dropdown.Item> : null}
+          {!expired ? <Dropdown.Item id="relogin" textValue="重新登录"><Label>重新登录</Label></Dropdown.Item> : null}
           {includeQuick && canCheckin ? (
             <Dropdown.Item id="checkin" textValue={a.checkin_done ? '重新签到' : '签到'}>
               <Label>{a.checkin_done ? '重新签到（今日已签）' : '签到'}</Label>
@@ -107,7 +112,7 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
   if (nowrap) {
     return (
       <div className="flex flex-nowrap items-center justify-end gap-0.5">
-        {recoveryBtn}
+        {expired ? loginButton : recoveryBtn}
         {btn('liveness', '测活', { ariaLabel: '测活：给这个号发一条最短的对话，看它现在能不能用' })}
         {moreMenu(true)}
       </div>
@@ -124,6 +129,7 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
           {btn('balance', balanceLabel, { ariaLabel: a.enterprise ? '刷新企业版分配额度' : '刷新余额' })}
           {canGrowthTasks && btn('tasks', '任务')}
           {btn('liveness', '测活', { ariaLabel: '测活：给这个号发一条最短的对话，看它现在能不能用' })}
+          {expired && loginButton}
           {recoveryBtn}
         </div>
         {moreMenu(false)}
@@ -137,6 +143,7 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
       {btn('balance', balanceLabel, { ariaLabel: a.enterprise ? '刷新企业版分配额度' : '刷新余额' })}
       {canGrowthTasks && btn('tasks', '任务')}
       {btn('liveness', '测活', { ariaLabel: '测活：给这个号发一条最短的对话，看它现在能不能用' })}
+      {expired && loginButton}
       {recoveryBtn ?? (
         <Tooltip delay={300}>
           {btn('pause', '暂停选号')}
@@ -144,6 +151,7 @@ export function AccountButtons({ a, health, busy, run, nowrap, compact, extra }:
         </Tooltip>
       )}
       {!a.disabled && btn('disable', '禁用')}
+      {!expired && loginButton}
       {extra}
       {btn('remove', '移除', { className: 'text-danger' })}
     </div>

@@ -74,6 +74,24 @@ func TestPanelUpdateCheck(t *testing.T) {
 	}
 }
 
+func TestPanelAnnouncements(t *testing.T) {
+	// 官方公告缺省开启：键缺席时保持 true，只有显式 false 才关闭。
+	c, err := ParseConfig([]byte(`{"panel":{"package_detail_limit":5}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Panel.Announcements {
+		t.Fatal("announcements should default to true")
+	}
+	off, err := ParseConfig([]byte(`{"panel":{"announcements":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if off.Panel.Announcements {
+		t.Fatal("explicit announcements=false should disable it")
+	}
+}
+
 func TestPanelUpdateChannel(t *testing.T) {
 	for raw, want := range map[string]string{
 		`{}`:                                        livecfg.UpdateChannelStable,
@@ -777,6 +795,36 @@ func TestLivenessDefaults(t *testing.T) {
 	}
 }
 
+// TestSessionHeartbeatDefaults 桌面端会话心跳：缺省开、每 30 分钟；可改分钟数；关掉时间隔为 0；开着但分钟数 <=0 回落 30。
+func TestSessionHeartbeatDefaults(t *testing.T) {
+	c := Default()
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Schedule.SessionHeartbeatEnabled || c.SessionHeartbeatInterval != 30*time.Minute {
+		t.Errorf("缺省: enabled=%v interval=%v", c.Schedule.SessionHeartbeatEnabled, c.SessionHeartbeatInterval)
+	}
+	fp := filepath.Join(t.TempDir(), "c.json")
+	for body, want := range map[string]time.Duration{
+		`{"schedule":{"session_heartbeat_minutes":15}}`:    15 * time.Minute,
+		`{"schedule":{"session_heartbeat_enabled":false}}`: 0,
+		`{"schedule":{"session_heartbeat_minutes":-1}}`:    30 * time.Minute,
+		`{"schedule":{"session_heartbeat_minutes":0}}`:     30 * time.Minute,
+		`{"schedule":{"balance_refresh_minutes":1}}`:       30 * time.Minute,
+	} {
+		if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.SessionHeartbeatInterval != want {
+			t.Errorf("%s: interval=%v want %v", body, c.SessionHeartbeatInterval, want)
+		}
+	}
+}
+
 // TestSchedulePacingAndKeepaliveRenewDefaults 验证定时保活提前续期窗口与后台任务节流抖动配置的默认值、0 关闭与非法值拒绝。
 func TestSchedulePacingAndKeepaliveRenewDefaults(t *testing.T) {
 	c := Default()
@@ -1083,6 +1131,38 @@ func TestModelsBlocked(t *testing.T) {
 	}
 }
 
+// TestModelsVisible 全局对外可见模型白名单配置：模式缺省 all、规整前缀与大小写去重；非法模式或含空白/空前缀报错。
+func TestModelsVisible(t *testing.T) {
+	def, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Models.VisibleMode != livecfg.ModelsVisibleAll || len(def.Models.Visible) != 0 {
+		t.Fatalf("默认 visible 配置异常: mode=%q list=%v", def.Models.VisibleMode, def.Models.Visible)
+	}
+	c, err := ParseConfig([]byte(`{"models":{"visible_mode":" WHITELIST ","visible":[" my-alias ","workbuddy:cn:GLM-*","cn:glm-*","global:gpt-5.5"," "]}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Models.VisibleMode != livecfg.ModelsVisibleWhitelist {
+		t.Fatalf("VisibleMode=%q want whitelist", c.Models.VisibleMode)
+	}
+	want := []string{"my-alias", "cn:GLM-*", "global:gpt-5.5"}
+	if !reflect.DeepEqual(c.Models.Visible, want) {
+		t.Fatalf("Models.Visible=%v want %v", c.Models.Visible, want)
+	}
+	for raw, wantErr := range map[string]string{
+		`{"models":{"visible_mode":"deny"}}`:      "只能是 all、whitelist",
+		`{"models":{"visible":["cn:"]}}`:          "渠道前缀后缺少模型名",
+		`{"models":{"visible":["traework:cn:"]}}`: "渠道前缀后缺少模型名",
+		`{"models":{"visible":["cn:glm 5.2"]}}`:   "不能有空白字符",
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("%s: err=%v want %q", raw, err, wantErr)
+		}
+	}
+}
+
 // TestDNSServers dns_servers：去空白与空项，IP、IP:端口、IPv6 都认；写域名或端口不对在加载时报错；
 // WB2A_DNS 逗号分隔覆盖。
 func TestDNSServers(t *testing.T) {
@@ -1157,5 +1237,185 @@ func TestCrossRealmModes(t *testing.T) {
 	}
 	if !strings.Contains(string(b), `"cross_realm":"merge"`) {
 		t.Errorf("序列化结果=%s，应含 \"cross_realm\":\"merge\"", b)
+	}
+}
+
+// TestDebugConfigAndEnv 调试模式：配置 debug=true 生效，WB2A_DEBUG 环境变量覆盖配置。
+func TestDebugConfigAndEnv(t *testing.T) {
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(fp, []byte(`{"debug":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Debug {
+		t.Fatalf("debug=true 应生效")
+	}
+	t.Setenv("WB2A_DEBUG", "0")
+	c2, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Debug {
+		t.Fatalf("WB2A_DEBUG=0 应覆盖配置里的 debug=true")
+	}
+	t.Setenv("WB2A_DEBUG", "1")
+	c3, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c3.Debug {
+		t.Fatalf("WB2A_DEBUG=1 应打开调试模式")
+	}
+}
+
+// TestDevicePlatformConfigAndEnv 验证 upstream.device_platform 默认 macos、支持 windows 与环境变量覆盖、拒绝非法值。
+func TestDevicePlatformConfigAndEnv(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Upstream.DevicePlatform != "macos" {
+		t.Fatalf("默认 device_platform = %q，应为 macos", c.Upstream.DevicePlatform)
+	}
+	dir := t.TempDir()
+	fp := filepath.Join(dir, "c.json")
+	if err := os.WriteFile(fp, []byte(`{"upstream":{"device_platform":"Windows"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Upstream.DevicePlatform != "windows" {
+		t.Fatalf("规整后 device_platform = %q，应为 windows", c2.Upstream.DevicePlatform)
+	}
+	t.Setenv("WB2A_DEVICE_PLATFORM", "darwin")
+	c3, err := Load(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3.Upstream.DevicePlatform != "macos" {
+		t.Fatalf("WB2A_DEVICE_PLATFORM=darwin 应规整为 macos，got %q", c3.Upstream.DevicePlatform)
+	}
+	if _, err := ParseConfig([]byte(`{"upstream":{"device_platform":"linux"}}`)); err == nil {
+		t.Fatal("非法 upstream.device_platform 应报错")
+	}
+	// timeout_seconds=0（未设置/显式归零）不得把显式指定的 device_platform 覆盖回 macos，也不得掩盖非法值。
+	cZero, err := ParseConfig([]byte(`{"upstream":{"timeout_seconds":0,"device_platform":"windows"}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig timeout_seconds=0 + windows: %v", err)
+	}
+	if cZero.Upstream.TimeoutSeconds != 120 || cZero.Upstream.DevicePlatform != "windows" {
+		t.Fatalf("timeout_seconds=0 不得覆盖 device_platform: timeout=%d platform=%q", cZero.Upstream.TimeoutSeconds, cZero.Upstream.DevicePlatform)
+	}
+	if _, err := ParseConfig([]byte(`{"upstream":{"timeout_seconds":0,"device_platform":"linux"}}`)); err == nil {
+		t.Fatal("timeout_seconds=0 配合非法 device_platform 仍应报错")
+	}
+}
+
+// TestKeepaliveAccountDelayConfig 验证保活独立账号间大间隔配置的默认值、解析与非法拒绝。
+func TestKeepaliveAccountDelayConfig(t *testing.T) {
+	c, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("ParseConfig default: %v", err)
+	}
+	if c.KeepaliveAccountDelayDur != 0 {
+		t.Fatalf("默认应为 0（沿用 task_account_delay）: %v", c.KeepaliveAccountDelayDur)
+	}
+
+	c2, err := ParseConfig([]byte(`{"schedule":{"keepalive_account_delay":"5m"}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig valid: %v", err)
+	}
+	if c2.KeepaliveAccountDelayDur != 5*time.Minute {
+		t.Fatalf("解析结果异常: %v", c2.KeepaliveAccountDelayDur)
+	}
+
+	for _, bad := range []string{
+		`{"schedule":{"keepalive_account_delay":"-1m"}}`,
+		`{"schedule":{"keepalive_account_delay":"not-a-dur"}}`,
+	} {
+		if _, err := ParseConfig([]byte(bad)); err == nil {
+			t.Fatalf("非法配置 %s 应报错", bad)
+		}
+	}
+}
+
+// TestDeviceTokenMaxAgeConfig 验证外部设备令牌超期硬作废配置的默认值、env 覆盖与非法拒绝。
+func TestDeviceTokenMaxAgeConfig(t *testing.T) {
+	c, err := ParseConfig([]byte(`{}`))
+	if err != nil {
+		t.Fatalf("ParseConfig default: %v", err)
+	}
+	if c.DeviceTokenMaxAgeDur != 0 {
+		t.Fatalf("默认应为 0 关闭: %v", c.DeviceTokenMaxAgeDur)
+	}
+
+	c2, err := ParseConfig([]byte(`{"upstream":{"device_token_max_age":"6m"}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig valid: %v", err)
+	}
+	if c2.DeviceTokenMaxAgeDur != 6*time.Minute {
+		t.Fatalf("解析结果异常: %v", c2.DeviceTokenMaxAgeDur)
+	}
+
+	t.Setenv("WB2A_DEVICE_TOKEN_MAX_AGE", "4m30s")
+	cEnv, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with WB2A_DEVICE_TOKEN_MAX_AGE: %v", err)
+	}
+	if cEnv.DeviceTokenMaxAgeDur != 270*time.Second {
+		t.Fatalf("WB2A_DEVICE_TOKEN_MAX_AGE 未生效: %v", cEnv.DeviceTokenMaxAgeDur)
+	}
+
+	for _, bad := range []string{
+		`{"upstream":{"device_token_max_age":"-5s"}}`,
+		`{"upstream":{"device_token_max_age":"bad"}}`,
+	} {
+		if _, err := ParseConfig([]byte(bad)); err == nil {
+			t.Fatalf("非法配置 %s 应报错", bad)
+		}
+	}
+}
+
+func TestCheckinSpread(t *testing.T) {
+	if Default().Schedule.CheckinSpread {
+		t.Fatal("分散签到应默认关闭")
+	}
+	if _, err := ParseConfig([]byte(`{"schedule":{"checkin_spread":"true"}}`)); err == nil {
+		t.Fatal("分散签到只接受布尔值")
+	}
+}
+
+func TestSessionStickyMaxPerAccountConfig(t *testing.T) {
+	if Default().SessionSticky.MaxPerAccount != 0 {
+		t.Fatalf("默认单账号粘性会话上限应为 0: %d", Default().SessionSticky.MaxPerAccount)
+	}
+	c, err := ParseConfig([]byte(`{"session_sticky":{"max_per_account":2}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig valid: %v", err)
+	}
+	if c.SessionSticky.MaxPerAccount != 2 {
+		t.Fatalf("max_per_account=%d want 2", c.SessionSticky.MaxPerAccount)
+	}
+	// 负值钳 0
+	cNeg, err := ParseConfig([]byte(`{"session_sticky":{"max_per_account":-5}}`))
+	if err != nil {
+		t.Fatalf("ParseConfig negative: %v", err)
+	}
+	if cNeg.SessionSticky.MaxPerAccount != 0 {
+		t.Fatalf("负值应钳为 0: %d", cNeg.SessionSticky.MaxPerAccount)
+	}
+	t.Setenv("WB2A_SESSION_MAX_PER_ACCOUNT", "4")
+	cEnv, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with WB2A_SESSION_MAX_PER_ACCOUNT: %v", err)
+	}
+	if cEnv.SessionSticky.MaxPerAccount != 4 {
+		t.Fatalf("WB2A_SESSION_MAX_PER_ACCOUNT 未生效: %d", cEnv.SessionSticky.MaxPerAccount)
 	}
 }

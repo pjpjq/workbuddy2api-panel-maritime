@@ -19,18 +19,26 @@ func newTestPanel() *Panel {
 // 面板安全响应头必须覆盖：页面、静态脚本、鉴权失败响应。
 func TestSecurityHeadersOnAllPanelResponses(t *testing.T) {
 	p := newTestPanel()
-	paths := []struct{ method, path string }{
-		{"GET", "/panel/"},
-		{"GET", "/panel/theme-init.js"},
-		{"GET", "/panel/assets/nonexistent.js"}, // 404
-		{"GET", "/panel/api/overview"},          // 401（未提供 key）
-		{"POST", "/panel/api/config"},           // 401
-		{"POST", "/panel/api/version/channel"},  // 401
-		{"GET", "/panel/api/nonexistent"},
+	paths := []struct {
+		method, path string
+		wantCode     int
+	}{
+		{"GET", "/panel/", 0},
+		{"GET", "/panel/theme-init.js", 0},
+		{"GET", "/panel/assets/nonexistent.js", 0},                          // 404
+		{"GET", "/panel/api/overview", http.StatusUnauthorized},             // 401（未提供 key）
+		{"POST", "/panel/api/config", http.StatusUnauthorized},              // 401
+		{"POST", "/panel/api/version/channel", http.StatusUnauthorized},     // 401
+		{"GET", "/panel/api/announcements", http.StatusUnauthorized},        // 401
+		{"POST", "/panel/api/announcements/check", http.StatusUnauthorized}, // 401
+		{"GET", "/panel/api/nonexistent", 0},
 	}
 	for _, c := range paths {
 		rec := httptest.NewRecorder()
 		p.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
+		if c.wantCode != 0 && rec.Code != c.wantCode {
+			t.Errorf("%s %s: code=%d want %d", c.method, c.path, rec.Code, c.wantCode)
+		}
 		h := rec.Header()
 		if got := h.Get("Content-Security-Policy"); got == "" {
 			t.Errorf("%s %s: missing CSP", c.method, c.path)
@@ -116,10 +124,20 @@ func TestValidUID(t *testing.T) {
 // 未带密钥的 API 请求必须 401；携带正确密钥则通过鉴权层（不再是 401）。
 func TestAuthLayerBehavior(t *testing.T) {
 	p := newTestPanel()
-	rec := httptest.NewRecorder()
-	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/api/overview", nil))
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("no key: code=%d want 401", rec.Code)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/panel/api/overview"},
+		{http.MethodGet, "/panel/api/device_token"},
+		{http.MethodPost, "/panel/api/device_token/refresh"},
+		{http.MethodPut, "/panel/api/device_token"},
+		{http.MethodDelete, "/panel/api/device_token"},
+		{http.MethodPut, "/panel/api/accounts/u1/device_token"},
+		{http.MethodDelete, "/panel/api/accounts/u1/device_token"},
+	} {
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s no key: code=%d want 401", tc.method, tc.path, rec.Code)
+		}
 	}
 	// 用不存在的路由验证"带正确 key 已过鉴权"（避免触碰依赖 nil 的 handler）。
 	rec2 := httptest.NewRecorder()

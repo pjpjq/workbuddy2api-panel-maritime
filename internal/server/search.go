@@ -80,20 +80,13 @@ func (h *Handler) searchAdmit(p principal) (settle func(ok bool), d *apikeys.Den
 	}, nil
 }
 
-// searchMeta 出站的会话 id 和轮次 id：客户端带了 X-Conversation-ID / X-Conversation-Request-ID 就原样转，
-// 没带就各生成一个（会话 id 带连字符、轮次 id 去连字符，同官方的形状）。换号重试用同一组。
+// searchMeta 提取客户端显式携带的会话 id 和轮次 id；留空则在 runSearch 内按账号各自生成，
+// 避免换号重试时把同一组 ID 发给两个不同账号。
 func searchMeta(hdr http.Header) upstream.ChatMeta {
-	meta := upstream.ChatMeta{
+	return upstream.ChatMeta{
 		ConversationID:        strings.TrimSpace(hdr.Get("X-Conversation-ID")),
 		ConversationRequestID: strings.TrimSpace(hdr.Get("X-Conversation-Request-ID")),
 	}
-	if meta.ConversationID == "" {
-		meta.ConversationID = session.NewUUIDv7()
-	}
-	if meta.ConversationRequestID == "" {
-		meta.ConversationRequestID = session.NewUUIDv7Hex()
-	}
-	return meta
 }
 
 // searchRealm 在哪个域选号：model 带了域前缀（Claude Code 子请求的 model 是主对话的模型）照前缀；
@@ -164,6 +157,16 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 	model = picked
 	tried, _ := h.keyScope(ctx) // 客户端密钥绑了分组时只用组里的号
 	realm, cnFirst := h.searchRealm(model, tried)
+	excludeRealm := realm
+	if cnFirst {
+		excludeRealm = ""
+	}
+	sessionDeadBlocked, sessionDeadUntil := h.excludeSessionDeadExits(tried, excludeRealm)
+	if cnFirst {
+		realm = h.cnFirstRealm(tried, "")
+	}
+	var sessionDeadKeyHit sessionDeadKey
+	sessionDeadHit := false
 	var lastErr error
 	var slot slotWait
 	for i := 0; i < h.cfg.MaxRotate; i++ {
@@ -210,7 +213,18 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 				lastErr = err
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
+					wasDisabled := h.isAccountDisabled(acct.UID)
+					disabledNow := h.cfg.Pool.DisableAuth(acct, "refresh session dead")
+					if disabledNow {
+						h.notifySessionDead(acct)
+						if key, active, until, stop := h.noteSessionDeadBurst(acct, wasDisabled, tried, "", realm, cnFirst, false); active {
+							sessionDeadKeyHit, sessionDeadHit = key, true
+							sessionDeadBlocked, sessionDeadUntil = true, until
+							if stop {
+								break
+							}
+						}
+					}
 				} else if !upstream.IsRouteError(err) {
 					h.cfg.Pool.NoteError(acct.UID) // 号的代理连不上不罚号
 				}
@@ -233,15 +247,31 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 			h.cfg.Pool.Release(acct.UID)
 			return nil, &searchFailure{status: http.StatusForbidden, code: "target_not_allowed", msg: errDispatchDenied.Error()}
 		}
+		// 每次选定账号后按账号隔离会话/轮次 ID（同号内 401 刷新重试复用，换号绝不复用上一账号的 ID；
+		// 重启后若 sessions.json 记录此前已有别的账号服务过该显式会话，同样不复用原值）。
+		var priorConvUIDs []string
+		if meta.ConversationID != "" && h.cfg.Session != nil {
+			priorConvUIDs = h.cfg.Session.WarmUIDs(meta.ConversationID)
+		}
+		acctMeta := upstream.ChatMeta{
+			ConversationID:        h.explicitIDs.ConversationID(acct.UID, meta.ConversationID, priorConvUIDs),
+			ConversationRequestID: h.explicitIDs.TurnID(acct.UID, meta.ConversationRequestID),
+		}
+		if acctMeta.ConversationID == "" {
+			acctMeta.ConversationID = session.NewUUIDv7()
+		}
+		if acctMeta.ConversationRequestID == "" {
+			acctMeta.ConversationRequestID = session.NewUUIDv7Hex()
+		}
 		usedToken := acct.AccessTokenValue()
 		st.attempts++
-		out, err := h.cfg.Upstream.Search(ctx, acct, q, meta)
+		out, err := h.cfg.Upstream.Search(ctx, acct, q, acctMeta)
 		if !refreshed && ctx.Err() == nil && upstream.IsRefreshableError(err) && strings.TrimSpace(acct.RefreshTokenValue()) != "" {
 			if ok, rerr := h.cfg.Upstream.RefreshAfter401(acct, usedToken); ok {
 				h.cfg.Pool.ClearSessionDead(acct.UID)
 				retryToken := acct.AccessTokenValue()
 				st.attempts++
-				out, err = h.cfg.Upstream.Search(ctx, acct, q, meta)
+				out, err = h.cfg.Upstream.Search(ctx, acct, q, acctMeta)
 				if ctx.Err() == nil && upstream.IsRefreshableError(err) {
 					h.cfg.Upstream.NoteRefresh401Rejected(acct, retryToken, "search")
 				}
@@ -250,8 +280,19 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 				if errors.As(rerr, &rue) && rue.Kind == upstream.ErrSessionDead {
 					h.cfg.Pool.Release(acct.UID)
 					lastErr = rerr
-					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-					log.Printf("WARN: [server] search refresh after 401 acct=%s: 刷新返回 12153，已禁用账号并换号", logfmt.Label(acct.UID, acct.Nickname))
+					wasDisabled := h.isAccountDisabled(acct.UID)
+					disabledNow := h.cfg.Pool.DisableAuth(acct, "refresh session dead")
+					if disabledNow {
+						log.Printf("WARN: [server] search refresh after 401 acct=%s: 刷新返回 12153，已禁用账号并换号", logfmt.Label(acct.UID, acct.Nickname))
+						h.notifySessionDead(acct)
+						if key, active, until, stop := h.noteSessionDeadBurst(acct, wasDisabled, tried, "", realm, cnFirst, false); active {
+							sessionDeadKeyHit, sessionDeadHit = key, true
+							sessionDeadBlocked, sessionDeadUntil = true, until
+							if stop {
+								break
+							}
+						}
+					}
 					if !rotateBackoff(i, ctx) {
 						break
 					}
@@ -264,35 +305,48 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 		}
 		h.cfg.Pool.Release(acct.UID)
 		if err == nil {
+			h.clearSessionDeadBurst(acct)
 			return out, nil
 		}
 		lastErr = err
 		if ctx.Err() != nil {
+			st.errMsg = sanitizeLogError(ctx.Err().Error())
 			break // 客户端走了：不换号，也不罚号
 		}
 		var ue *upstream.Error
 		if upstream.IsRouteError(err) {
-			// 号的代理连不上、号被代理池拦着：不罚号，只换号（同对话）。请求记录写上是哪个代理。
-			st.errMsg = err.Error()
+			// 号的代理连不上、号被代理池拦着：不罚号，只换号（同对话）；末端统一记入 st.errMsg。
 			if !rotateBackoff(i, ctx) {
 				break
 			}
 			continue
 		}
-		st.errMsg = ""
 		if !errors.As(err, &ue) {
 			if isUpstreamTimeout(err, false) {
 				// 超时不是号的问题，换号也是同一个慢上游：不罚号、不换号（同对话）。
 				log.Printf("WARN: [server] search timeout acct=%s: %v (rotation stopped, account not penalized)",
 					logfmt.Label(acct.UID, acct.Nickname), err)
-				return nil, h.searchGaveUp(fmt.Errorf("%w: %v", errUpstreamTimeout, err), &slot)
+				timeoutErr := fmt.Errorf("%w: %v", errUpstreamTimeout, err)
+				st.errMsg = terminalLogError(timeoutErr)
+				return nil, h.searchGaveUp(timeoutErr, &slot)
 			}
 			// 连不上上游：只喂连败计数（同对话）。
 			h.cfg.Pool.NoteFailures(acct.UID)
 		} else if f := h.searchStop(ue); f != nil {
 			return nil, f
 		} else if searchPenalized(ue.Kind) {
-			h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)
+			wasDisabled := ue.Kind == upstream.ErrSessionDead && h.isAccountDisabled(acct.UID)
+			activeAuth := ue.Kind == upstream.ErrSessionDead && h.cfg.Pool.AuthByUID(acct.UID) == acct
+			h.applyErrorPolicyFor(acct, acct.UID, ue.Kind, ue.Msg, "", ue)
+			if ue.Kind == upstream.ErrSessionDead && activeAuth {
+				if key, active, until, stop := h.noteSessionDeadBurst(acct, wasDisabled, tried, "", realm, cnFirst, false); active {
+					sessionDeadKeyHit, sessionDeadHit = key, true
+					sessionDeadBlocked, sessionDeadUntil = true, until
+					if stop {
+						break
+					}
+				}
+			}
 			if ue.Kind == upstream.ErrWafBlock {
 				if _, stop := h.noteWafBlock(acct.UID, tried, "", realm); stop {
 					break // 出口 IP 被 WAF 拦了，别的出口也没有号能接：换号不换 IP（同对话）
@@ -304,7 +358,31 @@ func (h *Handler) runSearch(ctx context.Context, q upstream.SearchQuery, model s
 			break
 		}
 	}
-	return nil, h.searchGaveUp(lastErr, &slot)
+	failOut := h.searchGaveUp(lastErr, &slot)
+	if lastErr == nil && sessionDeadBlocked {
+		msg, hint, _ := sessionDeadCircuitError(sessionDeadUntil)
+		failOut.code, failOut.msg, failOut.hint = sessionDeadCircuitCode, msg, hint
+		if st.errMsg == "" {
+			st.errMsg = fmt.Sprintf("%s: paused until %s", sessionDeadCircuitCode, sessionDeadUntil.Format("15:04:05"))
+		}
+	} else if sessionDeadHit && ueIsSessionDead(lastErr) {
+		if active, until := h.sessionDead.active(sessionDeadKeyHit); active {
+			msg, hint, _ := sessionDeadCircuitError(until)
+			failOut.code, failOut.hint = sessionDeadCircuitCode, hint
+			if strings.TrimSpace(failOut.msg) == "" {
+				failOut.msg = msg
+			}
+		}
+	}
+	if st.errMsg == "" {
+		st.errMsg = terminalLogError(lastErr)
+	}
+	return nil, failOut
+}
+
+func ueIsSessionDead(err error) bool {
+	var ue *upstream.Error
+	return errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead
 }
 
 // searchStop 换号也没用的上游错误，不罚号、不再换号，带上游原文回给客户端：请求本身的问题（11101、

@@ -6,17 +6,22 @@
 // 最早到期批次、连败 / 熔断计数、最近一次请求、上次测活、代理。数据取自总览（随 5 秒轮询实时更新）。
 // 账号备注、分组、优先级、不接的模型也在这里改（存在网关的号池状态里，备注各页的账号名都优先用它）。
 import { useState, type ReactNode } from 'react'
+import { ArrowsRotateRight, Copy, TrashBin } from '@gravity-ui/icons'
 import {
-  Button, Checkbox, CheckboxGroup, Chip, Description, Drawer, FieldError, Input, Label, Separator, Surface, Tag, TagGroup, TextField, toast, useMediaQuery,
+  Button, Checkbox, CheckboxGroup, Chip, Description, Drawer, FieldError, Input, Label, NumberField, Separator, Spinner, Surface, Tag, TagGroup, TextField, toast, useMediaQuery,
 } from '@heroui/react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { activeRateLimits, creditsText, livenessSummary, NOTE_MAX, rateLimitInfo, type Health } from '../../lib/accounts'
-import { acct, post } from '../../lib/api'
+import { acct, del, errorMessage, post } from '../../lib/api'
 import { chargeText } from '../../lib/billing'
-import { ago, dateTime, formatLatency, formatRate, formatTokenCount, fmtTok, timeMs, untilBeijingDay } from '../../lib/format'
+import { copyText } from '../../lib/clipboard'
+import {
+  devicePlatformLabel, deviceTokenBadge, deviceTokenModeLabel, deviceTokenPushCurl, needsDevicePlatformHint,
+} from '../../lib/deviceToken'
+import { ago, dateTime, formatLatency, formatRate, formatTokenCount, fmtTok, isZeroTime, timeMs, untilBeijingDay } from '../../lib/format'
 import { toastError } from '../../lib/hooks'
-import { qk, useGroups } from '../../lib/queries'
-import type { Account, BlockedModel, Overview, ProxyAccount } from '../../lib/types'
+import { qk, useAccountDeviceToken, useGroups, useOverview } from '../../lib/queries'
+import type { Account, BlockedModel, DeviceTokenRefreshResp, Overview, ProxyAccount, SessionStatusResp } from '../../lib/types'
 import { ModelPatternInput } from '../../components/ModelPatternInput'
 import { useConfirm } from '../../components/useConfirm'
 import { AccountButtons } from './AccountButtons'
@@ -63,8 +68,10 @@ export function AccountDrawer({ account: a, health, proxy, now, busy, run, onBin
   const isWide = useMediaQuery('(min-width: 640px)')
   const [noteDirty, setNoteDirty] = useState(false)
   const [priorityDirty, setPriorityDirty] = useState(false)
+  const [creditFloorDirty, setCreditFloorDirty] = useState(false)
+  const [stickyLimitDirty, setStickyLimitDirty] = useState(false)
   const [confirmEl, ask] = useConfirm()
-  const hasUnsaved = noteDirty || priorityDirty
+  const hasUnsaved = noteDirty || priorityDirty || creditFloorDirty || stickyLimitDirty
 
   const requestClose = () => {
     if (!hasUnsaved) {
@@ -73,12 +80,14 @@ export function AccountDrawer({ account: a, health, proxy, now, busy, run, onBin
     }
     ask({
       title: '放弃未保存的更改？',
-      body: '备注或优先级有尚未点击「保存」的改动，关闭抽屉后这些改动将丢失。',
+      body: '备注、优先级或单号限制有尚未点击「保存」的改动，关闭抽屉后这些改动将丢失。',
       confirmLabel: '放弃并关闭',
       danger: false,
       onConfirm: () => {
         setNoteDirty(false)
         setPriorityDirty(false)
+        setCreditFloorDirty(false)
+        setStickyLimitDirty(false)
         onClose()
       },
     })
@@ -101,6 +110,8 @@ export function AccountDrawer({ account: a, health, proxy, now, busy, run, onBin
                 onBind={onBind}
                 onNoteDirty={setNoteDirty}
                 onPriorityDirty={setPriorityDirty}
+                onCreditFloorDirty={setCreditFloorDirty}
+                onStickyLimitDirty={setStickyLimitDirty}
               />
             )}
           </Drawer.Dialog>
@@ -257,7 +268,338 @@ function PriorityEditor({ a, onDirtyChange }: { a: Account; onDirtyChange: (dirt
   )
 }
 
-function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorityDirty }: {
+/** 单账号可选非负整数覆盖（跟随全局 = null；0 = 显式关闭/不限；>0 = 独立阈值） */
+function OptionalOverrideEditor({
+  label,
+  followLabel,
+  description,
+  initial,
+  defaultCustom,
+  saving,
+  onDirtyChange,
+  onSave,
+}: {
+  label: string
+  followLabel: string
+  description: string
+  initial: number | null
+  defaultCustom: number
+  saving: boolean
+  onDirtyChange: (dirty: boolean) => void
+  onSave: (val: number | null) => void
+}) {
+  const [followGlobal, setFollowGlobal] = useState(initial == null)
+  const [customVal, setCustomVal] = useState(initial ?? defaultCustom)
+  const current: number | null = followGlobal ? null : customVal
+  const dirty = current !== initial
+
+  const updateFollow = (nextFollow: boolean) => {
+    setFollowGlobal(nextFollow)
+    const nextVal = nextFollow ? null : customVal
+    onDirtyChange(nextVal !== initial)
+  }
+  const updateCustom = (v: number) => {
+    const clean = Number.isNaN(v) ? 0 : Math.max(0, Math.round(v))
+    setCustomVal(clean)
+    onDirtyChange((followGlobal ? null : clean) !== initial)
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium">{label}</span>
+        <Button size="sm" variant="secondary" isDisabled={!dirty} isPending={saving} onPress={() => onSave(current)}>
+          保存
+        </Button>
+      </div>
+      <Checkbox isSelected={followGlobal} onChange={updateFollow}>
+        <Checkbox.Content>
+          <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+          {followLabel}
+        </Checkbox.Content>
+      </Checkbox>
+      {!followGlobal && (
+        <NumberField
+          value={customVal}
+          onChange={updateCustom}
+          minValue={0}
+          formatOptions={{ maximumFractionDigits: 0 }}
+        >
+          <Label className="sr-only">{label}</Label>
+          <NumberField.Group>
+            <NumberField.DecrementButton />
+            <NumberField.Input />
+            <NumberField.IncrementButton />
+          </NumberField.Group>
+          <Description>{description}</Description>
+        </NumberField>
+      )}
+    </div>
+  )
+}
+
+function CreditFloorEditor({ a, globalFloor, onDirtyChange }: { a: Account; globalFloor: number; onDirtyChange: (dirty: boolean) => void }) {
+  const patch = usePatchAccount(a.uid)
+  const initial = a.credit_floor ?? null
+  const save = useMutation({
+    mutationFn: (val: number | null) => post<{ credit_floor: number | null }>(acct(a.uid, 'credit_floor'), { credit_floor: val }),
+    onSuccess: (d, val) => {
+      const saved = d && 'credit_floor' in d ? d.credit_floor : val
+      patch({ credit_floor: saved })
+      onDirtyChange(false)
+      toast.success(saved == null ? '保底积分已恢复跟随全局' : saved === 0 ? '已为该号显式关闭保底积分' : `单号保底积分已设为 ${saved}`)
+    },
+    onError: (e) => toastError(e),
+  })
+  return (
+    <OptionalOverrideEditor
+      label="单号保底积分"
+      followLabel={`跟随全局（当前 ${globalFloor > 0 ? globalFloor + ' 分' : '关闭'}）`}
+      description="余额低于此值时该号不接实测收费模型；设为 0 表示显式关闭该号保底。"
+      initial={initial}
+      defaultCustom={globalFloor > 0 ? globalFloor : 100}
+      saving={save.isPending}
+      onDirtyChange={onDirtyChange}
+      onSave={(val) => save.mutate(val)}
+    />
+  )
+}
+
+function StickyLimitEditor({ a, globalLimit, stickyEnabled, onDirtyChange }: { a: Account; globalLimit: number; stickyEnabled: boolean; onDirtyChange: (dirty: boolean) => void }) {
+  const patch = usePatchAccount(a.uid)
+  const initial = a.max_sticky_sessions ?? null
+  const save = useMutation({
+    mutationFn: (val: number | null) => post<{ max_sticky_sessions: number | null }>(acct(a.uid, 'sticky_limit'), { max_sticky_sessions: val }),
+    onSuccess: (d, val) => {
+      const saved = d && 'max_sticky_sessions' in d ? d.max_sticky_sessions : val
+      patch({ max_sticky_sessions: saved })
+      onDirtyChange(false)
+      toast.success(saved == null ? '活跃粘性会话上限已恢复跟随全局' : saved === 0 ? '已为该号显式放开粘性会话上限' : `单号活跃粘性会话上限已设为 ${saved}`)
+    },
+    onError: (e) => toastError(e),
+  })
+  return (
+    <OptionalOverrideEditor
+      label="单号活跃粘性会话上限"
+      followLabel={`跟随全局（当前 ${globalLimit > 0 ? globalLimit + ' 个' : '不限'}）`}
+      description={stickyEnabled
+        ? '同时绑定到该号的未过期粘性会话数上限（老会话 TTL 过期前不再接新会话）；设为 0 表示显式不限。'
+        : '当前会话粘性路由未开启，开启 session_sticky.enabled 后生效；设为 0 表示显式不限。'}
+      initial={initial}
+      defaultCustom={globalLimit > 0 ? globalLimit : 1}
+      saving={save.isPending}
+      onDirtyChange={onDirtyChange}
+      onSave={(val) => save.mutate(val)}
+    />
+  )
+}
+
+/** 单账号实际命中的外部设备令牌（X-Device-Token）脱敏状态：用于确认该账号是否吃到按号目录 / 按号推送 / 全局供票 */
+function AccountDeviceTokenSection({ a, now }: { a: Account; now: number }) {
+  const qc = useQueryClient()
+  const { data, isLoading, isError, error, refetch } = useAccountDeviceToken(a.uid, true)
+  const [refreshing, setRefreshing] = useState(false)
+  const [clearing, setClearing] = useState(false)
+  const [confirmEl, ask] = useConfirm()
+
+  const refresh = async () => {
+    setRefreshing(true)
+    try {
+      const res = await post<DeviceTokenRefreshResp>('device_token/refresh', {})
+      if (res.status) qc.setQueryData(qk.deviceToken, res.status)
+      const latest = await refetch()
+      if (latest.data?.ready) {
+        toast.success(`该账号已命中外部设备令牌（${deviceTokenModeLabel(latest.data)}）`)
+      } else {
+        toast.info(latest.data?.hint || '该账号当前未附带外部设备令牌')
+      }
+    } catch (e) {
+      toastError(e, '检查失败：')
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const clearAccountPush = async () => {
+    setClearing(true)
+    try {
+      const res = await del<DeviceTokenRefreshResp>(acct(a.uid, 'device_token'))
+      if (res.status) qc.setQueryData(qk.deviceToken, res.status)
+      await qc.invalidateQueries({ queryKey: qk.accountDeviceToken(a.uid) })
+      toast.success('已清除该账号的按号推送令牌')
+    } catch (e) {
+      toastError(e, '清除失败：')
+    } finally {
+      setClearing(false)
+    }
+  }
+
+  const copyPushCurl = () => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:7863'
+    void copyText(deviceTokenPushCurl(origin, a.uid)).then(
+      () => toast.success('已复制该账号的按号推送 curl（请替换 <你的api_key> 与令牌值）'),
+      () => toast.danger('复制失败，请手动查看接入文档'),
+    )
+  }
+
+  const badge = data ? deviceTokenBadge(data, 'account') : null
+  const platformText = data ? devicePlatformLabel(data) : ''
+  const showPlatformHint = data ? needsDevicePlatformHint(data) : false
+  const issuedMs = timeMs(data?.issued_at)
+  const updatedMs = timeMs(data?.updated_at)
+  const expiresMs = timeMs(data?.expires_at)
+
+  return (
+    <Section title="外部设备令牌">
+      {isLoading && !data ? (
+        <p className="flex items-center gap-2 py-1 text-xs text-muted">
+          <Spinner size="sm" />正在检查该账号的外部设备令牌状态…
+        </p>
+      ) : isError && !data ? (
+        <div className="flex items-center justify-between gap-2 py-1 text-xs text-warning">
+          <span className="break-words">{errorMessage(error)}</span>
+          <Button size="sm" variant="secondary" className="shrink-0" onPress={() => void refetch()}>重试</Button>
+        </div>
+      ) : data ? (
+        <>
+          <Row label="命中状态">
+            <span className="inline-flex flex-wrap items-center justify-end gap-1.5">
+              {badge && <Chip size="sm" variant="soft" color={badge.color}>{badge.label}</Chip>}
+              <span className="text-xs text-muted">{deviceTokenModeLabel(data)}</span>
+            </span>
+          </Row>
+          {data.token_prefix && (
+            <Row label="脱敏指纹">
+              <span className="break-all font-mono text-xs">
+                {data.token_prefix}{data.token_len ? ` · ${data.token_len} B` : ''}
+              </span>
+            </Row>
+          )}
+          {platformText && (
+            <Row label="设备画像">
+              <span className="text-xs">{platformText}</span>
+            </Row>
+          )}
+          {issuedMs != null && !isZeroTime(data.issued_at) && (
+            <Row label="令牌签发">{ago(data.issued_at, now)}（{dateTime(issuedMs)}）</Row>
+          )}
+          {updatedMs != null && !isZeroTime(data.updated_at) && (
+            <Row label="最近更新">{ago(data.updated_at, now)}（{dateTime(updatedMs)}）</Row>
+          )}
+          {expiresMs != null && (
+            <Row label="TTL 到期">{dateTime(expiresMs)}</Row>
+          )}
+          {data.ready && data.downgraded && (
+            <p className="mt-1 text-xs text-warning">检测到该 v3 令牌外层为离线降级态（0x01），通常表示供票端当时无法连上图灵服务，建议检查网络后重采。</p>
+          )}
+          {data.ready && data.stale && (
+            <p className="mt-1 text-xs text-warning">该令牌签发或更新时间已超过 5 分钟，建议检查外部供票是否正常刷新。</p>
+          )}
+          {showPlatformHint && (
+            <p className="mt-1 text-xs text-muted">若供票来自 Windows / Wine，可在配置页切换默认设备画像，或在推送/JSON 中声明 platform=windows。</p>
+          )}
+          {data.hint && (
+            <p className={`mt-1 break-words text-xs ${data.expired ? 'text-danger' : 'text-muted'}`}>{data.hint}</p>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5 pt-2">
+            <Button size="sm" variant="secondary" isPending={refreshing} onPress={() => void refresh()}>
+              <ArrowsRotateRight />立即检查
+            </Button>
+            <Button size="sm" variant="ghost" onPress={copyPushCurl}>
+              <Copy />复制按号推送 curl
+            </Button>
+            {data.mode === 'push_per_account' && data.ready && (
+              <Button
+                size="sm"
+                variant="danger-soft"
+                isPending={clearing}
+                onPress={() => ask({
+                  title: '清除该账号的推送令牌？',
+                  body: '将从内存移除该账号的按号推送令牌，不影响磁盘文件或全局配置。',
+                  confirmLabel: '清除',
+                  onConfirm: () => void clearAccountPush(),
+                })}
+              >
+                <TrashBin />清除该号推送
+              </Button>
+            )}
+          </div>
+        </>
+      ) : null}
+      {confirmEl}
+    </Section>
+  )
+}
+
+/** 桌面端会话生命周期（sessions/report、sessions/heartbeat、sessions/status）观测与手动只读探测 */
+function AccountSessionSection({ a, now }: { a: Account; now: number }) {
+  const patch = usePatchAccount(a.uid)
+  const [probing, setProbing] = useState(false)
+  const sp = a.session_presence
+  const revoked = a.session_revoked
+
+  const probeStatus = async () => {
+    setProbing(true)
+    try {
+      const res = await post<SessionStatusResp>(acct(a.uid, 'session_status'), {})
+      if (res.status?.revoked) {
+        patch({ session_revoked: res.session_revoked ?? { reason: res.status.reason || 'session_revoked', title: res.status.title, content: res.status.content, revoked_at: res.status.revoked_at, checked_at: new Date().toISOString() } })
+        toast.warning(`服务端确认会话已吊销：${res.status.title || res.status.reason || 'session_revoked'}`)
+      } else {
+        patch({ session_revoked: undefined })
+        toast.success(`服务端未报告吊销（HTTP ${res.status?.http_status ?? 200}）`)
+      }
+    } catch (e) {
+      toastError(e, '会话状态探测失败：')
+    } finally {
+      setProbing(false)
+    }
+  }
+
+  return (
+    <Section title="会话生命周期">
+      {revoked && (
+        <Surface variant="secondary" className="mb-2 rounded-xl border border-danger/30 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-danger">{revoked.title || '服务端确认会话已吊销'}</span>
+            <Chip size="sm" variant="soft" color="danger">{revoked.reason || 'session_revoked'}</Chip>
+          </div>
+          {revoked.content && <p className="mt-1 break-words text-muted">{revoked.content}</p>}
+          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-muted">
+            {revoked.revoked_at && !isZeroTime(revoked.revoked_at) && <span>吊销时间：{when(revoked.revoked_at)}</span>}
+            {revoked.checked_at && !isZeroTime(revoked.checked_at) && <span>探测时间：{ago(revoked.checked_at, now)}</span>}
+          </div>
+        </Surface>
+      )}
+      {sp ? (
+        <>
+          <Row label="最近会话上报">{sp.last_report_at && !isZeroTime(sp.last_report_at) ? `${ago(sp.last_report_at, now)}（${when(sp.last_report_at)}）` : '尚未上报'}</Row>
+          <Row label="最近心跳">{sp.last_heartbeat_at && !isZeroTime(sp.last_heartbeat_at) ? `${ago(sp.last_heartbeat_at, now)}（${when(sp.last_heartbeat_at)}）` : '尚未心跳'}</Row>
+          {sp.next_heartbeat_at && !isZeroTime(sp.next_heartbeat_at) && (
+            <Row label="计划下次心跳">{when(sp.next_heartbeat_at)}</Row>
+          )}
+          {sp.last_error && (
+            <Row label="最近异常">
+              <span className="break-all text-warning">
+                {sp.last_error}
+                {sp.last_error_at && !isZeroTime(sp.last_error_at) ? `（${ago(sp.last_error_at, now)}）` : ''}
+              </span>
+            </Row>
+          )}
+        </>
+      ) : !revoked ? (
+        <p className="text-xs text-muted">尚未记录会话上报或心跳；开启「配置 → 定时任务 → 桌面端会话心跳」后自动上报并定期心跳。</p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-1.5 pt-2">
+        <Button size="sm" variant="secondary" isPending={probing} onPress={() => void probeStatus()}>
+          <ArrowsRotateRight />探测会话状态
+        </Button>
+      </div>
+    </Section>
+  )
+}
+
+function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorityDirty, onCreditFloorDirty, onStickyLimitDirty }: {
   a: Account
   health: Health
   proxy?: ProxyAccount
@@ -267,7 +609,15 @@ function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorit
   onBind?: (uid: string) => void
   onNoteDirty: (dirty: boolean) => void
   onPriorityDirty: (dirty: boolean) => void
+  onCreditFloorDirty: (dirty: boolean) => void
+  onStickyLimitDirty: (dirty: boolean) => void
 }) {
+  const overview = useOverview().data
+  const globalFloor = overview?.credit_floor ?? 0
+  const globalStickyLimit = overview?.sticky_max_per_account ?? 0
+  const stickyEnabled = overview?.sticky_enabled ?? false
+  const effectiveFloor = a.credit_floor != null ? a.credit_floor : globalFloor
+  const effectiveStickyLimit = a.max_sticky_sessions != null ? a.max_sticky_sessions : globalStickyLimit
   const limited = activeRateLimits(a)
   const costs = (a.model_costs || []).filter((c) => c.model)
   const tu = a.token_usage || {}
@@ -298,6 +648,14 @@ function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorit
           <Row label="熔断计数">{a.breaker_fails}{breaker != null && breaker > now && <span className="text-warning">（熔断至 {dateTime(breaker)}）</span>}</Row>
           {!!a.soft_streak && <Row label="连续软冷却">{a.soft_streak} 次（退避指数）</Row>}
           <Row label="在途请求">{a.in_flight}</Row>
+          {(stickyEnabled || !!a.sticky_sessions || a.max_sticky_sessions != null) && (
+            <Row label="活跃粘性会话">
+              {a.sticky_sessions ?? 0}
+              {' / '}
+              {effectiveStickyLimit > 0 ? effectiveStickyLimit : '不限'}
+              {a.max_sticky_sessions != null && <span className="text-muted">（单号覆盖）</span>}
+            </Row>
+          )}
         </Section>
 
         {(onBind || proxy) && (
@@ -326,10 +684,35 @@ function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorit
         )}
 
         <Separator />
+        <AccountDeviceTokenSection key={a.uid} a={a} now={now} />
+
+        <Separator />
+        <AccountSessionSection key={`sess-${a.uid}`} a={a} now={now} />
+
+        <Separator />
         <Section title="分组与优先级">
           <div className="flex flex-col gap-4">
             <GroupsEditor a={a} />
             <PriorityEditor key={a.uid} a={a} onDirtyChange={onPriorityDirty} />
+          </div>
+        </Section>
+
+        <Separator />
+        <Section title="单号限制与保底">
+          <div className="flex flex-col gap-4">
+            <StickyLimitEditor
+              key={`sticky-${a.uid}-${a.max_sticky_sessions ?? 'g'}`}
+              a={a}
+              globalLimit={globalStickyLimit}
+              stickyEnabled={stickyEnabled}
+              onDirtyChange={onStickyLimitDirty}
+            />
+            <CreditFloorEditor
+              key={`floor-${a.uid}-${a.credit_floor ?? 'g'}`}
+              a={a}
+              globalFloor={globalFloor}
+              onDirtyChange={onCreditFloorDirty}
+            />
           </div>
         </Section>
 
@@ -366,6 +749,10 @@ function Body({ a, health, proxy, now, busy, run, onBind, onNoteDirty, onPriorit
         <Separator />
         <Section title="积分">
           <Row label={a.enterprise ? '剩余 / 分配额度' : '剩余 / 总额'}>{creditsText(a.credits, a.credits_total)}</Row>
+          <Row label="生效保底">
+            {effectiveFloor > 0 ? `${fmtTok(effectiveFloor)} 分` : '关闭'}
+            <span className="text-muted">（{a.credit_floor != null ? '单号覆盖' : '跟随全局'}）</span>
+          </Row>
           {a.enterprise && <p className="text-xs text-muted">企业版额度按周期重置，未用完即作废；这里只能看到分配给这个号的额度，企业池总额只有管理员可见。</p>}
           {earliest != null && earliest > now && (
             <Row label="最早到期">{fmtTok(a.credits_earliest_remaining)} 分 · {untilBeijingDay(earliest, now)}（{dateTime(earliest)}）</Row>

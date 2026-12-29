@@ -107,12 +107,22 @@ type Status struct {
 	LastSuccessTime time.Time `json:"last_success,omitempty"`
 	// LastLiveness 最近一次测活的结果；没测过为 nil。
 	LastLiveness *LivenessResult `json:"last_liveness,omitempty"`
+	// SessionPresence 桌面端会话生命周期观测（sessions/report 与 sessions/heartbeat）；未执行过为 nil。
+	SessionPresence *SessionPresence `json:"session_presence,omitempty"`
+	// SessionRevoked 服务端 GET /v2/plugin/auth/sessions/status 探测确认的吊销详情；未确认吊销为 nil。
+	SessionRevoked *SessionRevokedInfo `json:"session_revoked,omitempty"`
 	// BlockedModels 号不接的模型（上游拒绝后自动加的、面板手动加的）。
 	BlockedModels []BlockedModel `json:"blocked_models,omitempty"`
 	// Groups 号所在的分组 id；Priority 优先级，越小越先用，默认 0。
-	Groups      []string  `json:"groups,omitempty"`
-	Priority    int       `json:"priority"`
-	LastErrTime time.Time `json:"last_err,omitempty"`
+	Groups   []string `json:"groups,omitempty"`
+	Priority int      `json:"priority"`
+	// CreditFloor 单账号积分保底覆盖：nil = 跟随全局 pool.credit_floor；0 = 显式关闭本号保底；>0 = 本号独立保底。
+	CreditFloor *int64 `json:"credit_floor,omitempty"`
+	// MaxStickySessions 单账号活跃粘性会话数上限覆盖：nil = 跟随全局 session_sticky.max_per_account；0 = 显式不限；>0 = 本号上限。
+	MaxStickySessions *int `json:"max_sticky_sessions,omitempty"`
+	// StickySessions 当前绑定在本账号上的未过期粘性会话数（运行态观测，由面板总览注入，不持久化）。
+	StickySessions int       `json:"sticky_sessions,omitempty"`
+	LastErrTime    time.Time `json:"last_err,omitempty"`
 	// CheckinDone 本地今日已签到（签到成功或上游"今天已签到"幂等拒绝均算）。
 	// global 域账号无签到体系，恒为 false。面板签到按钮据此显示 签到/已签。
 	CheckinDone bool       `json:"checkin_done,omitempty"`
@@ -131,6 +141,24 @@ type Status struct {
 	InFlight     int       `json:"in_flight"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+}
+
+// SessionPresence 账号的桌面端会话上报与心跳观测（脱敏，不含令牌原文）。
+type SessionPresence struct {
+	LastReportAt    time.Time `json:"last_report_at,omitempty"`
+	LastHeartbeatAt time.Time `json:"last_heartbeat_at,omitempty"`
+	NextHeartbeatAt time.Time `json:"next_heartbeat_at,omitempty"`
+	LastError       string    `json:"last_error,omitempty"`
+	LastErrorAt     time.Time `json:"last_error_at,omitempty"`
+}
+
+// SessionRevokedInfo 服务端 GET /v2/plugin/auth/sessions/status 探测确认的吊销详情。
+type SessionRevokedInfo struct {
+	Reason    string    `json:"reason,omitempty"`
+	Title     string    `json:"title,omitempty"`
+	Content   string    `json:"content,omitempty"`
+	RevokedAt time.Time `json:"revoked_at,omitempty"`
+	CheckedAt time.Time `json:"checked_at,omitempty"`
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -229,10 +257,23 @@ type entry struct {
 	// groups 号所在的分组 id，priority 号的优先级（越小越先用，见 groups.go），都持久化。
 	groups   []string
 	priority int
-	reason   string
+	// creditFloor 单账号积分保底覆盖（nil = 跟随全局，0 = 显式关闭，>0 = 独立保底），持久化。
+	creditFloor *int64
+	// maxStickySessions 单账号活跃粘性会话数上限覆盖（nil = 跟随全局，0 = 显式不限，>0 = 独立上限），持久化。
+	maxStickySessions *int
+	reason            string
 	// liveness 最近一次测活的结果（Status.LastLiveness），持久化；nil = 没测过。
 	liveness *LivenessResult
-	lastUsed time.Time // 最近被选中时刻（防并发撞号）
+	// 桌面端会话生命周期观测：lastSessionReportAt / lastSessionHeartbeatAt / sessionRevoked 持久化，
+	// 使重启后不重复对同一老会话重复打 sessions/report，且保留服务端吊销原因供面板排查；
+	// nextSessionHeartbeatAt / sessionErr / sessionErrAt 为运行态。
+	lastSessionReportAt    time.Time
+	lastSessionHeartbeatAt time.Time
+	nextSessionHeartbeatAt time.Time
+	sessionErr             string
+	sessionErrAt           time.Time
+	sessionRevoked         *SessionRevokedInfo
+	lastUsed               time.Time // 最近被选中时刻（防并发撞号）
 	// usedSeq 单调递增的选中序号：每次被 pick 选中时取 p.pickSeq 自增值。
 	// Windows 等平台 time.Now() 精度有限（~0.5ms），高并发/快速连续选号时多个
 	// 账号 lastUsed 完全相等，基于 wall-clock 的 LRU/防惊群判定失效。
@@ -465,13 +506,19 @@ type stateAccount struct {
 	Until        time.Time `json:"until,omitempty"`
 	// Liveness 最近一次测活的结果（entry.liveness 同源）。
 	Liveness *LivenessResult `json:"liveness,omitempty"`
+	// LastSessionReportAt / LastSessionHeartbeatAt / SessionRevoked 桌面端会话生命周期持久化记录。
+	LastSessionReportAt    time.Time           `json:"last_session_report_at,omitempty"`
+	LastSessionHeartbeatAt time.Time           `json:"last_session_heartbeat_at,omitempty"`
+	SessionRevoked         *SessionRevokedInfo `json:"session_revoked,omitempty"`
 	// BlockedModels 号不接的模型（entry.blockedModels 同源）。
 	BlockedModels []BlockedModel `json:"blocked_models,omitempty"`
 	// Groups / Priority 号所在的分组与优先级（entry.groups / entry.priority 同源）。
-	Groups       []string `json:"groups,omitempty"`
-	Priority     int      `json:"priority,omitempty"`
-	CoolKind     CoolKind `json:"cool_kind"`
-	SuccessCount int64    `json:"success_count,omitempty"`
+	Groups            []string `json:"groups,omitempty"`
+	Priority          int      `json:"priority,omitempty"`
+	CreditFloor       *int64   `json:"credit_floor,omitempty"`
+	MaxStickySessions *int     `json:"max_sticky_sessions,omitempty"`
+	CoolKind          CoolKind `json:"cool_kind"`
+	SuccessCount      int64    `json:"success_count,omitempty"`
 	// err_total 累计错误计数。旧版 err_count（连续错误）仍可读：加载时映射到 err_total，
 	// 仅作一次性迁移，不再回写 err_count。
 	ErrTotal    int64     `json:"err_total,omitempty"`

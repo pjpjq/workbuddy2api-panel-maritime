@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/yreidev/workbuddy2api-panel/internal/debuglog"
 )
 
 // ErrIdleWatchdog 空闲看门狗到点掐流：上游静默超过 idle_timeout，cancel 的是本次
@@ -52,11 +54,12 @@ func (b *idleMonitoringBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Close 停掉后台 goroutine、取消请求 context、关闭底流，保证无泄漏。
+// Close 停掉后台 goroutine、先关闭底流再取消请求 context，避免正常收尾时与 readLoop 竞态。
 func (b *idleMonitoringBody) Close() error {
 	b.stopOnce.Do(func() { close(b.stopCh) })
+	err := b.rc.Close()
 	b.cancel()
-	return b.rc.Close()
+	return err
 }
 
 func (b *idleMonitoringBody) idleFor() time.Duration {
@@ -86,7 +89,9 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
 			case <-b.stopCh:
 				return
 			case <-t.C:
-				if b.idleFor() > idle {
+				if idleFor := b.idleFor(); idleFor > idle {
+					debuglog.Printf("[upstream] idle watchdog fired: 已静默 %s（idle_timeout=%s），取消派生的上游 ctx",
+						idleFor.Round(time.Millisecond), idle)
 					b.fired.Store(true)
 					cancel()
 					return

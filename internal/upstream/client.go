@@ -8,7 +8,10 @@ package upstream
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +32,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/debuglog"
 	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/session"
 )
@@ -709,6 +713,13 @@ type Client struct {
 	// 面板保存配置热改，与 SanitizeFingerprints 同样用 atomic.Bool。
 	ModelOptimization atomic.Bool
 
+	// UpstreamGzip 出站 chat 请求体 gzip 压缩（Content-Encoding: gzip），对齐官方 5.13.2 / 5.13.4
+	// 内置 CLI 的 GzipRequestProcessor（两域 productFeatures.RequestBodyGzip 均为 true，无最小字节阈值）：
+	// 仅面向官方 WorkBuddy 入口且非 client_name="SaaS" 旧行为、非空 POST 正文时启用；自定义中转自动跳过，
+	// 压缩出错或上游以 415 / 400(11101 gzip 无法解析) 拒收时自动回退明文重试一次。
+	// cmd/server 启动时由 envUpstreamGzip() 置位（默认开启，可设 WB2A_UPSTREAM_GZIP=0/false/off 关闭）。
+	UpstreamGzip atomic.Bool
+
 	// OnEarning 领到积分时调用（签到、领奖、补偿、旅行、新手礼包、连登兑换，见 earning.go）；nil = 不记。
 	// 在发出第一个请求之前设好，之后不再改。
 	OnEarning func(Earning)
@@ -734,12 +745,27 @@ type Client struct {
 	// 缺省 false（反代安全边界）；handler 在 chat 路径按请求把 clientIP 传入 ChatStream。
 	PassthroughIP bool
 
-	// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底来源：config upstream.device_token。
-	// 解析优先级：auth.Auth.DeviceToken > DeviceToken（config）> DeviceTokenFile（文件）。
+	// DeviceToken 设备令牌（X-Device-Token 头）静态全局兜底来源：config upstream.device_token。
+	// 解析优先级（实时源优先）：按号推送 API > DeviceTokenFile（单文件/按号目录）> 全局推送 API >
+	// auth.Auth.DeviceToken > DeviceToken（config 全局静态兜底）。
 	DeviceToken string
 
-	// DeviceTokenFile 设备 token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
+	// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，上限 64 KiB；支持单文件与按号目录 <dir>/<uid>.txt）。
 	DeviceTokenFile string
+
+	// DevicePlatform 全局默认出站设备画像平台（"macos" 或 "windows"，空 = "macos"）。
+	// 当某个账号命中的外部 X-Device-Token 显式声明了 platform 时，按号自动跟随令牌平台。
+	DevicePlatform string
+
+	// DeviceTokenMaxAge 外部设备令牌最大有效期（config upstream.device_token_max_age，热生效）：
+	// <=0 表示关闭（超 5 分钟仅在面板标 stale 提醒，仍继续发送）；>0 时依据 v3: 外层明文签发时刻
+	// 与动态来源更新时间判定，超期即硬作废不发送（宁缺毋滥，绝不回落更旧静态缓存）。
+	DeviceTokenMaxAge time.Duration
+
+	// dtPushMu 保护通过面板 API 推送的外部实时设备令牌（仅驻留进程内存，绝不落盘）。
+	dtPushMu     sync.Mutex
+	dtPushGlobal *pushedDeviceToken
+	dtPushByUID  map[string]pushedDeviceToken
 
 	// ChatBaseCN / BillingBaseCN 国内版上游 base，默认都是官方产品入口 https://www.workbuddy.cn
 	// （桌面端 product.json 的 endpoint；copilot.tencent.com 是官方的备用入口）。1.1.2 以前分别是
@@ -906,13 +932,12 @@ func (c *Client) prepareBodyWithOpts(body []byte, realm string, opts OfficialBod
 		//（issue #84：往 WorkBuddy 上游发 low/max 非法，须降级到 high）。
 		efforts, defs = globalEffortMap(efforts, defs)
 	}
-	body = PrepareBodyOptWithEffortsAndDefault(body, c.SanitizeFingerprints.Load(), efforts, defs)
+	// 单趟完成「结构归一化/thinking/sanitize」+「官方 CLI 字段补齐」：原先两步各做一轮
+	// 全量 解码→改写→编码，长上下文（body 几 MB）时白白多花一轮 JSON。见 prepareChatBody。
 	// 不再自动补 prompt_cache_key（客户端自己带的照转）：官方客户端不发它；10-19 生产实测
 	// deepseek、glm、kimi 两域带不带都不多命中，glm 会话 id 每轮换新时带它反而更少命中。
 	// 前缀缓存靠稳定的 X-Conversation-ID，见 ChatHeaders。
-	// cache_retention / reasoning_summary / extra_vars.{harnessMetadata,initiator} 对齐官方 CLI 2.176.0。
-	body = InjectOfficialBodyFieldsWithOpts(body, opts)
-	return body
+	return prepareChatBody(body, c.SanitizeFingerprints.Load(), efforts, defs, opts)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1130,6 +1155,9 @@ func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) (bool,
 }
 
 func (c *Client) refreshTokenSingleFlight(a *auth.Auth, shouldRun func() bool, arm401Guard bool) (bool, bool, error) {
+	if a.IsRetired() {
+		return false, false, errors.New("refresh skipped: auth retired")
+	}
 	key := refreshKey(a)
 	c.refreshMu.Lock()
 	if c.refreshInFlight == nil {
@@ -1149,20 +1177,26 @@ func (c *Client) refreshTokenSingleFlight(a *auth.Auth, shouldRun func() bool, a
 	c.refreshMu.Unlock()
 
 	err := c.refreshTokenOnce(a)
-	if err != nil && isSessionDead(err) && adoptNewerTokensFromDisk(a) {
+	if err != nil && isSessionDead(err) && !a.IsRetired() && adoptNewerTokensFromDisk(a) {
 		// 跨进程竞态：磁盘 RT 已被别的进程 rotate 过，用新 RT 再试一次。
+		// 已退役对象禁止采纳磁盘新凭证，防止把并发重新登录写盘的新会话令牌读回来消费。
 		err = c.refreshTokenOnce(a)
 	}
 
+	retired := a.IsRetired()
 	var postAT, postRT string
-	if err == nil {
-		postAT = strings.TrimSpace(a.AccessTokenValue())
-		postRT = strings.TrimSpace(a.RefreshTokenValue())
+	if !retired {
+		if err == nil {
+			postAT = strings.TrimSpace(a.AccessTokenValue())
+			postRT = strings.TrimSpace(a.RefreshTokenValue())
+		} else if arm401Guard {
+			postRT = strings.TrimSpace(a.RefreshTokenValue())
+		}
 	}
 
 	c.refreshMu.Lock()
 	delete(c.refreshInFlight, key)
-	if err == nil {
+	if !retired && err == nil {
 		delete(c.refresh401Fail, key)
 		if arm401Guard && refreshAfter401RejectCooldown > 0 && postAT != "" {
 			if c.refresh401Guard == nil {
@@ -1182,6 +1216,16 @@ func (c *Client) refreshTokenSingleFlight(a *auth.Auth, shouldRun func() bool, a
 			}
 		} else {
 			delete(c.refresh401Guard, key)
+		}
+	} else if !retired && arm401Guard && refreshAfter401Cooldown > 0 && postRT != "" {
+		// 释放单飞锁的同时原子写入失败冷却，消除并发 401 之间滑过单飞空窗重复打 /token/refresh 的竞态。
+		if c.refresh401Fail == nil {
+			c.refresh401Fail = make(map[string]refresh401FailEntry)
+		}
+		c.refresh401Fail[key] = refresh401FailEntry{
+			rt:    postRT,
+			until: time.Now().Add(refreshAfter401Cooldown),
+			err:   err,
 		}
 	}
 	// 持锁移除 in-flight 后再写结果并关 channel，避免被唤醒方或新请求抢先再次命中刚结束的旧票据。
@@ -1360,25 +1404,19 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 	c.refreshMu.Unlock()
 
 	expBefore := authExpiresAt(a)
+	var cachedFailErr error
 	ran, leader, err := c.refreshTokenSingleFlight(a, func() bool {
+		curRT := strings.TrimSpace(a.RefreshTokenValue())
+		if fail, ok := c.refresh401Fail[key]; ok &&
+			(fail.rt == rtBefore || (curRT != "" && fail.rt == curRT)) &&
+			time.Now().Before(fail.until) {
+			cachedFailErr = fail.err
+			return false
+		}
 		cur := strings.TrimSpace(a.AccessTokenValue())
 		return cur == "" || used == "" || cur == used
 	}, true)
 	if err != nil {
-		if refreshAfter401Cooldown > 0 {
-			c.refreshMu.Lock()
-			if c.refresh401Fail == nil {
-				c.refresh401Fail = make(map[string]refresh401FailEntry)
-			}
-			if strings.TrimSpace(a.RefreshTokenValue()) == rtBefore {
-				c.refresh401Fail[key] = refresh401FailEntry{
-					rt:    rtBefore,
-					until: time.Now().Add(refreshAfter401Cooldown),
-					err:   err,
-				}
-			}
-			c.refreshMu.Unlock()
-		}
 		if leader {
 			if refreshAfter401Cooldown > 0 {
 				log.Printf("WARN: [upstream] refresh_after_401 acct=%s: 收到 401 后按需刷新失败（%s 内同刷新令牌不再重试）: %v",
@@ -1391,6 +1429,9 @@ func (c *Client) RefreshAfter401(a *auth.Auth, usedToken string) (bool, error) {
 		return false, err
 	}
 	if !ran {
+		if cachedFailErr != nil {
+			return false, cachedFailErr
+		}
 		curAT := strings.TrimSpace(a.AccessTokenValue())
 		curRT := strings.TrimSpace(a.RefreshTokenValue())
 		c.refreshMu.Lock()
@@ -1503,9 +1544,9 @@ func isSessionDead(err error) bool {
 
 // adoptNewerTokensFromDisk 在 refresh 失败后读回 auth 文件：若磁盘 RT 与内存不同
 // （另一进程已刷新并写回），采纳磁盘 token 并返回 true，供调用方重试一次。
-// 读文件失败、解析失败、RT 一致均返回 false（不改内存状态），保持失败语义。
+// 读文件失败、解析失败、RT 一致或当前对象已退役均返回 false（不改内存状态），保持失败语义。
 func adoptNewerTokensFromDisk(a *auth.Auth) bool {
-	if a.FilePath == "" {
+	if a == nil || a.FilePath == "" || a.IsRetired() {
 		return false
 	}
 	raw, err := os.ReadFile(a.FilePath)
@@ -1513,24 +1554,10 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 		return false
 	}
 	disk, err := auth.Parse(raw)
-	if err != nil || strings.TrimSpace(disk.RefreshToken) == "" {
+	if err != nil {
 		return false
 	}
-	a.Lock()
-	defer a.Unlock()
-	if disk.RefreshToken == a.RefreshToken {
-		return false
-	}
-	// 单调性守卫：若内存与磁盘都有明确到期时间且磁盘更早，说明磁盘是此前写盘失败遗留的旧凭证，绝不倒退回旧 RT。
-	if a.ExpiresAt > 0 && disk.ExpiresAt > 0 && disk.ExpiresAt < a.ExpiresAt {
-		return false
-	}
-	a.AccessToken = disk.AccessToken
-	a.RefreshToken = disk.RefreshToken
-	if disk.ExpiresAt > 0 {
-		a.ExpiresAt = disk.ExpiresAt
-	}
-	return true
+	return a.AdoptDiskTokens(disk)
 }
 
 // refreshTokenOnce 是单次刷新本体（调用方 RefreshToken 已保证同账号串行）。
@@ -1556,7 +1583,7 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 		ctx, cancel = context.WithTimeout(ctx, refreshIOTimeout)
 		defer cancel()
 	}
-	req, err := newAccountRequest(ctx, a, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+	req, err := newAccountRequest(withWorkBuddyWire(ctx, c.desktopWireKind(wbWireFramework)), a, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return err
 	}
@@ -1591,6 +1618,10 @@ func (c *Client) refreshTokenOnce(a *auth.Auth) error {
 	res := c.refreshTokenCall(req, cn)
 	data := res.data
 	if res.err != nil {
+		if isSessionDead(res.err) {
+			log.Printf("WARN: [upstream] refresh acct=%s: 上游返回 12153 会话已吊销（rt_fp=%s；若同账号在其他客户端/工具登录刷新，旧 RT 会被挤兑作废）",
+				logfmt.Label(a.UID, a.Nickname), rtFingerprint(rtSnapshot))
+		}
 		return res.err
 	}
 	var tok struct {
@@ -1754,7 +1785,7 @@ func (c *Client) commitRefreshedTokens(a *auth.Auth, atBefore, rtSnapshot, newAT
 		a.ExpiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
 	}
 	a.Unlock()
-	if a.FilePath != "" {
+	if a.FilePath != "" && !a.IsRetired() {
 		if serr := a.SaveAtomic(); serr != nil {
 			c.clearRefreshSaved(refreshKey(a))
 			log.Printf("ERR: [upstream] refresh acct=%s: 新令牌写盘失败（重启后可能触发旧 refreshToken 重放失效）: %v",
@@ -1763,7 +1794,21 @@ func (c *Client) commitRefreshedTokens(a *auth.Auth, atBefore, rtSnapshot, newAT
 			c.markRefreshSaved(refreshKey(a), strings.TrimSpace(newAT))
 		}
 	}
+	if newRT != "" && newRT != rtSnapshot {
+		log.Printf("INFO: [upstream] refresh acct=%s: RT 已轮换 rt_fp=%s→%s",
+			logfmt.Label(a.UID, a.Nickname), rtFingerprint(rtSnapshot), rtFingerprint(newRT))
+	}
 	return true
+}
+
+// rtFingerprint 返回刷新令牌的 12 位 SHA-256 短指纹，用于日志关联 RT 轮换而不暴露令牌原文。
+func rtFingerprint(rt string) string {
+	rt = strings.TrimSpace(rt)
+	if rt == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rt))
+	return hex.EncodeToString(sum[:6])
 }
 
 // refreshTokenCall 发刷新请求；国内版仅在请求尚未写出到上游连接（DNS / 拨号 / TLS 握手失败）时
@@ -1892,7 +1937,7 @@ func (c *Client) refreshAccountCheck(ctx context.Context, base string, global bo
 	if global {
 		path = "/v2/plugin/accounts"
 	}
-	req, err := newAccountRequest(ctx, a, http.MethodGet, base+path, nil)
+	req, err := newAccountRequest(withWorkBuddyWire(ctx, c.desktopWireKind(wbWireFramework)), a, http.MethodGet, base+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1974,32 +2019,122 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	if meta.MessageID == "" {
 		meta.MessageID = session.NewUUIDv7Hex()
 	}
+	prepStart := time.Now()
 	prepared := c.prepareBodyWithOpts(body, a.Realm(), OfficialBodyOpts{
-		CliVersion:     c.cliVersion(a),
-		CacheRetention: defaultCacheRetention,
-		HarnessStep:    meta.HarnessStep,
+		CliVersion:            c.cliVersion(a),
+		CacheRetention:        defaultCacheRetention,
+		HarnessStep:           meta.HarnessStep,
+		AccountUID:            a.UID,
+		ConversationID:        meta.ConversationID,
+		ConversationRequestID: meta.ConversationRequestID,
+		PromptCacheKey:        meta.PromptCacheKey,
 	})
+	prepDone := time.Now()
 	if c.globalOn(a) {
 		prepared = ensureConsoleSystem(prepared)
 	}
 	base := c.chatBase(a)
+	// 出站对话正文 gzip 压缩（对齐官方 5.13.2 / 5.13.4 内置 CLI 的 GzipRequestProcessor）：
+	// 两域 productFeatures.RequestBodyGzip 均为 true 且无最小字节阈值；仅面向官方 WorkBuddy 入口
+	// 且非 client_name="SaaS" 旧行为、非空正文时执行，跳过自定义中转；压缩出错或上游明确拒收 gzip 时回退明文。
+	sendBody := prepared
+	gzEncoded := false
+	if c.UpstreamGzip.Load() && c.attributionClientName() != "SaaS" && isOfficialChatOrigin(base) && len(prepared) > 0 {
+		gzStart := time.Now()
+		if gz, gzErr := gzipBytes(prepared); gzErr == nil {
+			sendBody, gzEncoded = gz, true
+			debuglog.Printf("[upstream] chat gzip acct=%s: %dB→%dB in %s",
+				logfmt.Label(a.UID, a.Nickname), len(prepared), len(gz), time.Since(gzStart).Round(time.Millisecond))
+		} else {
+			log.Printf("WARN: [upstream] chat gzip acct=%s: %v（回退明文）", logfmt.Label(a.UID, a.Nickname), gzErr)
+		}
+	}
 	// 请求头只生成一次：ChatHeaders 里的 X-Request-ID、会话 id 每次调用都会新生成，
 	// 切入口时请求头、请求体要原样复用（见 failover.go）。这里建的请求只用来出头。
-	hreq, err := http.NewRequest(http.MethodPost, base+chatCompletionsPath, bytes.NewReader(prepared))
+	hreq, err := http.NewRequest(http.MethodPost, base+chatCompletionsPath, bytes.NewReader(sendBody))
 	if err != nil {
 		return nil, 0, nil, err
 	}
 	c.ChatHeaders(hreq, a, clientIP, meta)
+	if gzEncoded {
+		hreq.Header.Set("Content-Encoding", "gzip")
+	}
+	debuglog.Printf("[upstream] chat prep acct=%s: body=%dB→%dB prepare=%s req_headers=%s",
+		logfmt.Label(a.UID, a.Nickname), len(body), len(prepared),
+		prepDone.Sub(prepStart).Round(time.Millisecond), time.Since(prepDone).Round(time.Millisecond))
 	header := hreq.Header
 
 	// 选入口：前门熔断器关着发 chatBase，打开时可能直接发备用入口（见 failover.go）。
 	plan := c.chatFailoverPlan(a, base)
-	if !plan.active {
-		first := c.chatStreamOnce(ctx, a, plan.firstBase, header, prepared, nil)
-		return first.rc, first.status, first.body, first.err
+	probed := false
+	sendOnce := func(hdr http.Header, payload []byte, gz bool) (io.ReadCloser, int, []byte, error) {
+		pm := chatPayloadMeta{rawBytes: len(prepared), gzipped: gz, probed: &probed}
+		if !plan.active {
+			first := c.chatStreamOnce(ctx, a, plan.firstBase, hdr, payload, nil, pm)
+			return first.rc, first.status, first.body, first.err
+		}
+		// 国内版可信前门：在入口与地址之间按官方规则切换（见 failover.go）。
+		return c.chatStreamWithFailover(ctx, a, plan, hdr, payload, pm)
 	}
-	// 国内版可信前门：在入口与地址之间按官方规则切换（见 failover.go）。
-	return c.chatStreamWithFailover(ctx, a, plan, header, prepared)
+	rc, status, respBody, err = sendOnce(header, sendBody, gzEncoded)
+	if gzEncoded && isGzipRejectedResponse(status, respBody) {
+		if rc != nil {
+			_ = rc.Close()
+		}
+		log.Printf("WARN: [upstream] chat gzip acct=%s origin=%s rejected (http %d), retrying once in plaintext",
+			logfmt.Label(a.UID, a.Nickname), failoverOrigin(base), status)
+		plainHeader := header.Clone()
+		plainHeader.Del("Content-Encoding")
+		return sendOnce(plainHeader, prepared, false)
+	}
+	return rc, status, respBody, err
+}
+
+// isGzipRejectedResponse 判定上游是否明确拒绝了 Content-Encoding: gzip 压缩体：
+// HTTP 415 Unsupported Media Type，或 HTTP 400 + ErrBadParams 且响应提示把 gzip 魔数 0x1f 送进了 JSON 解析器。
+// 这类错误发生在模型路由与推理之前，安全重试一次明文不会造成重复扣费。
+func isGzipRejectedResponse(status int, body []byte) bool {
+	if status == http.StatusUnsupportedMediaType {
+		return true
+	}
+	if status != http.StatusBadRequest || len(body) == 0 {
+		return false
+	}
+	s := string(body)
+	if Classify(status, s) != ErrBadParams {
+		return false
+	}
+	lower := strings.ToLower(s)
+	return strings.Contains(lower, `\x1f`) || strings.Contains(lower, "\x1f") || strings.Contains(lower, "gzip")
+}
+
+// isOfficialChatOrigin 报告对话目标 origin 是否为官方 WorkBuddy 入口（国内主/备选/备用入口
+// 或国际版默认入口）。对齐官方 GzipRequestProcessor：配置自定义中转时跳过请求体 gzip，
+// 避免第三方中转不支持解压 Content-Encoding: gzip。
+func isOfficialChatOrigin(base string) bool {
+	switch failoverOrigin(base) {
+	case cnProductEndpoint, failoverAltOrigin, failoverBackupOrigin, defaultGlobalBase:
+		return true
+	}
+	return false
+}
+
+// gzipBytes 以 BestSpeed 压一份 body（长上下文几十 MB，压缩 CPU 也要算进耗时）。
+func gzipBytes(src []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.Grow(len(src)/2 + 64)
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(src); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // chatOnceResult 一次对话请求的结果（chatStreamOnce 的返回值）。cancel 供外层
@@ -2016,17 +2151,7 @@ type chatOnceResult struct {
 // 逻辑原样抽出，供入口切换与地址层复用。header 由外层 ChatHeaders 只生成一次后传入，
 // 保证切入口时请求头原样复用、请求体每次重新造 bytes.NewReader，只换 scheme+host。
 // rt 非 nil 时用地址层的「钉 IP」Transport 发这次请求（URL、Host、SNI 都不变）。
-func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string, header http.Header, prepared []byte, rt http.RoundTripper) chatOnceResult {
-	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody）。
-	// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
-	// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
-	reqCtx, cancel := context.WithCancel(ctx)
-	req, err := newAccountRequest(reqCtx, a, http.MethodPost, origin+chatCompletionsPath, bytes.NewReader(prepared))
-	if err != nil {
-		cancel()
-		return chatOnceResult{err: err}
-	}
-	req.Header = header.Clone()
+func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string, header http.Header, prepared []byte, rt http.RoundTripper, pm chatPayloadMeta) chatOnceResult {
 	hc := c.chatHTTP()
 	if rt != nil {
 		// 钉 IP 的 Transport 独立（连接池里的连接连的是别的 IP）：复制 client 只换
@@ -2035,51 +2160,132 @@ func (c *Client) chatStreamOnce(ctx context.Context, a *auth.Auth, origin string
 		cp.Transport = rt
 		hc = &cp
 	}
-	resp, err := doDecoded(hc, req)
-	if err != nil {
-		cancel()
-		if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
-			// 调用方（客户端或前端反代）已取消请求，并非上游连接故障：不按 ERR 误报，
-			// 也不清空共享空闲连接池（避免连累其他并发请求）。
-			log.Printf("WARN: [upstream] chat_stream acct=%s: request canceled by caller: %v", logfmt.Label(a.UID, a.Nickname), err)
+	for attempt := 0; attempt < 2; attempt++ {
+		// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody）。
+		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
+		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
+		reqCtx, cancel := context.WithCancel(ctx)
+		var reused, wroteOK, gotFirstByte atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) {
+				reused.Store(false)
+				wroteOK.Store(false)
+				gotFirstByte.Store(false)
+			},
+			GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wroteOK.Store(true)
+				}
+			},
+			GotFirstResponseByte: func() { gotFirstByte.Store(true) },
+		}
+		req, err := newAccountRequest(withWorkBuddyWire(httptrace.WithClientTrace(reqCtx, trace), c.desktopWireKind(wbWireChat)), a, http.MethodPost, origin+chatCompletionsPath, bytes.NewReader(prepared))
+		if err != nil {
+			cancel()
 			return chatOnceResult{err: err}
 		}
-		log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-		// 传输层失败 → 清空所用 Transport 的空闲连接（连接层加固）：失败连接可能仍
-		// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
-		// 不够，主动清池才断根。
-		roundTripCloseIdle(hc.Transport)
-		return chatOnceResult{err: err}
+		req.Header = header.Clone()
+		start := time.Now()
+		resp, err := doDecoded(hc, req)
+		if err != nil {
+			cancel()
+			elapsed := time.Since(start)
+			debuglog.Printf("[upstream] chat_stream acct=%s: transport error after %s (attempt=%d reused=%t wrote=%t): %v",
+				logfmt.Label(a.UID, a.Nickname), elapsed.Round(time.Millisecond), attempt+1, reused.Load(), wroteOK.Load(), err)
+			if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
+				// 调用方（客户端或前端反代）已取消请求，并非上游连接故障：不按 ERR 误报，
+				// 也不清空共享空闲连接池（避免连累其他并发请求）。
+				log.Printf("WARN: [upstream] chat_stream acct=%s: request canceled by caller: %v", logfmt.Label(a.UID, a.Nickname), err)
+				return chatOnceResult{err: err}
+			}
+			// 传输层失败 → 清空所用 Transport 中当前账号的空闲连接（连接层加固）：失败连接可能仍
+			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
+			// 不够，主动清池才断根，同时不连累其他健康账号的连接池。
+			closeIdleForAccount(hc.Transport, a.UID)
+			if attempt == 0 && ctx.Err() == nil && shouldRetryStaleReusedConn(err, reused.Load(), wroteOK.Load(), gotFirstByte.Load(), elapsed) {
+				log.Printf("WARN: [upstream] chat_stream acct=%s: reused idle conn failed (%s), retrying once on fresh connection",
+					logfmt.Label(a.UID, a.Nickname), logfmt.MaskIPs(err.Error()))
+				continue
+			}
+			// 线上传输体 > 2 MiB 且首字节前被对端重置：APISIX / OpenResty 拒收失效 token 时常直接 TCP RST
+			// 而非返回 401；执行至多一次只读余额探针复核，确认 401 即直接升级为标准 401 错误闭环处理。
+			if isLargeBodyEdgeResetErr(err, len(prepared), gotFirstByte.Load()) {
+				rawBytes := pm.rawBytes
+				if rawBytes <= 0 {
+					rawBytes = len(prepared)
+				}
+				didProbe := false
+				if pm.probed == nil || !*pm.probed {
+					if pm.probed != nil {
+						*pm.probed = true
+					}
+					didProbe = true
+					if probeBody, probeHdr, confirmed := c.probeEdgeAuthRefusal(ctx, a, origin); confirmed {
+						kind := Classify(http.StatusUnauthorized, string(probeBody))
+						if kind == ErrNone {
+							kind = ErrClient
+						}
+						log.Printf("WARN: [upstream] chat_stream acct=%s: large body reset (wire=%.1fMiB raw=%.1fMiB) confirmed as HTTP 401 (%s) via billing probe",
+							logfmt.Label(a.UID, a.Nickname), float64(len(prepared))/(1<<20), float64(rawBytes)/(1<<20), kind)
+						ue := &Error{
+							Kind:   kind,
+							Status: http.StatusUnauthorized,
+							Msg:    truncate(string(probeBody), 200),
+						}
+						if d, ok := ParseRetryAfter(probeHdr); ok {
+							ue.RetryAfter = d
+						}
+						return chatOnceResult{status: http.StatusUnauthorized, body: probeBody, err: ue}
+					}
+				}
+				lre := &LargePayloadResetError{
+					WireBytes: len(prepared),
+					RawBytes:  rawBytes,
+					Gzipped:   pm.gzipped,
+					Probed:    didProbe,
+					Err:       err,
+				}
+				log.Printf("WARN: [upstream] chat_stream acct=%s: %s（>2 MiB 请求被边缘鉴权拒收时常直接重置连接而非返回 401）",
+					logfmt.Label(a.UID, a.Nickname), lre.Error())
+				return chatOnceResult{err: lre}
+			}
+			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
+			return chatOnceResult{err: err}
+		}
+		debuglog.Printf("[upstream] chat_stream acct=%s: response headers in %s status=%d (idle_timeout=%s)",
+			logfmt.Label(a.UID, a.Nickname), time.Since(start).Round(time.Millisecond), resp.StatusCode, c.IdleTimeout)
+		if resp.StatusCode >= 400 {
+			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			cancel()
+			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
+			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
+			if rerr != nil {
+				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
+				return chatOnceResult{err: fmt.Errorf("read body: %w", rerr)}
+			}
+			kind := Classify(resp.StatusCode, string(raw))
+			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
+			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
+			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
+			if kind == ErrNone {
+				return chatOnceResult{status: resp.StatusCode, body: raw}
+			}
+			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+			if d, ok := ParseRetryAfter(resp.Header); ok {
+				ue.RetryAfter = d
+			}
+			return chatOnceResult{status: resp.StatusCode, body: raw, err: ue}
+		}
+		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
+		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
+		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+		return chatOnceResult{rc: monitorBody(resp.Body, c.IdleTimeout, cancel), status: resp.StatusCode, cancel: cancel}
 	}
-	if resp.StatusCode >= 400 {
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		cancel()
-		// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
-		// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
-		if rerr != nil {
-			log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
-			return chatOnceResult{err: fmt.Errorf("read body: %w", rerr)}
-		}
-		kind := Classify(resp.StatusCode, string(raw))
-		log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-			logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
-		// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
-		// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
-		// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
-		if kind == ErrNone {
-			return chatOnceResult{status: resp.StatusCode, body: raw}
-		}
-		ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
-		if d, ok := ParseRetryAfter(resp.Header); ok {
-			ue.RetryAfter = d
-		}
-		return chatOnceResult{status: resp.StatusCode, body: raw, err: ue}
-	}
-	// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
-	// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
-	// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-	return chatOnceResult{rc: monitorBody(resp.Body, c.IdleTimeout, cancel), status: resp.StatusCode, cancel: cancel}
+	return chatOnceResult{}
 }
 
 // ModelInfo 动态模型信息（含 maxInputTokens/maxOutputTokens + 上游模型对象全字段）。
@@ -2094,19 +2300,21 @@ type ModelInfo struct {
 	DefaultEffort string   // reasoning.defaultEffort（新模型键）或 reasoning.effort（老模型键）；空=未返回
 
 	// 模型目录全字段（models-full-fields）：
-	Description        string   // descriptionZh 中文描述
-	Credits            string   // credits 积分倍率原文（如 "x0.05"），仅展示不参与选号
-	Tags               []string // tags 模型标签（含 badge:限时免费 等）
-	Vendor             string   // vendor 厂商标识
-	IsDefault          bool     // isDefault 是否默认模型
-	SupportsReasoning  bool     // supportsReasoning 是否支持推理
-	SupportsToolCall   bool     // supportsToolCall 是否支持工具调用
-	OnlyReasoning      bool     // onlyReasoning 是否纯推理模型
-	SupportsImages     bool     // 顶层 supportsImages（多模态能力，透出到 /v1/models）
-	MaxAllowedSize     int64    // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
-	CanDisableThinking bool     // reasoning.canDisableThinking：思考可关（off 档可用）
-	ReasoningEffort    string   // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
-	ReasoningSummary   string   // reasoning.summary 推理摘要模式（如 "auto"）
+	Description            string   // descriptionZh 中文描述
+	Credits                string   // credits 积分倍率原文（如 "x0.05"），仅展示不参与选号
+	Tags                   []string // tags 模型标签（含 badge:限时免费 等）
+	Vendor                 string   // vendor 厂商标识
+	IsDefault              bool     // isDefault 是否默认模型
+	SupportsReasoning      bool     // supportsReasoning 是否支持推理
+	SupportsReasoningKnown bool     // 上游显式下发了 supportsReasoning（区分已知非推理与未知）
+	SupportsToolCall       bool     // supportsToolCall 是否支持工具调用
+	OnlyReasoning          bool     // onlyReasoning 是否纯推理模型
+	SupportsImages         bool     // 顶层 supportsImages（多模态能力，透出到 /v1/models）
+	SupportsImagesKnown    bool     // 上游显式下发了 supportsImages（区分已知纯文本与未知）
+	MaxAllowedSize         int64    // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
+	CanDisableThinking     bool     // reasoning.canDisableThinking：思考可关（off 档可用）
+	ReasoningEffort        string   // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
+	ReasoningSummary       string   // reasoning.summary 推理摘要模式（如 "auto"）
 
 	// 优惠（modelPromotions，/v3/config data.modelPromotions）：Credits 是**牌价**
 	//（转正后基准倍率），Promo* 是当前生效的限时优惠——面板据此显示「生效价 +
@@ -2138,8 +2346,8 @@ type dynModelEntry struct {
 	MaxOutputTokens int64    `json:"maxOutputTokens"`
 	MaxAllowedSize  int64    `json:"maxAllowedSize"`
 	Disabled        bool     `json:"disabled"`
-	SupportsImages  bool     `json:"supportsImages"`
-	SupportsReason  bool     `json:"supportsReasoning"`
+	SupportsImages  *bool    `json:"supportsImages"`
+	SupportsReason  *bool    `json:"supportsReasoning"`
 	SupportsTool    bool     `json:"supportsToolCall"`
 	OnlyReasoning   bool     `json:"onlyReasoning"`
 	Reasoning       struct {
@@ -2158,26 +2366,38 @@ func (m dynModelEntry) modelInfo() ModelInfo {
 	if def == "" {
 		def = m.Reasoning.Effort
 	}
+	var supportsImages, supportsImagesKnown bool
+	if m.SupportsImages != nil {
+		supportsImages = *m.SupportsImages
+		supportsImagesKnown = true
+	}
+	var supportsReason, supportsReasonKnown bool
+	if m.SupportsReason != nil {
+		supportsReason = *m.SupportsReason
+		supportsReasonKnown = true
+	}
 	return ModelInfo{
-		ID:                 m.ID,
-		Name:               m.Name,
-		ContextWindow:      m.MaxInputTokens,
-		MaxTokens:          m.MaxOutputTokens,
-		Efforts:            m.Reasoning.SupportedEfforts,
-		DefaultEffort:      def,
-		SupportsImages:     m.SupportsImages,
-		Description:        m.Description,
-		Credits:            m.Credits,
-		Tags:               m.Tags,
-		Vendor:             m.Vendor,
-		IsDefault:          m.IsDefault,
-		SupportsReasoning:  m.SupportsReason,
-		SupportsToolCall:   m.SupportsTool,
-		OnlyReasoning:      m.OnlyReasoning,
-		MaxAllowedSize:     m.MaxAllowedSize,
-		CanDisableThinking: m.Reasoning.CanDisableThinking,
-		ReasoningEffort:    m.Reasoning.Effort,
-		ReasoningSummary:   m.Reasoning.Summary,
+		ID:                     m.ID,
+		Name:                   m.Name,
+		ContextWindow:          m.MaxInputTokens,
+		MaxTokens:              m.MaxOutputTokens,
+		Efforts:                m.Reasoning.SupportedEfforts,
+		DefaultEffort:          def,
+		SupportsImages:         supportsImages,
+		SupportsImagesKnown:    supportsImagesKnown,
+		Description:            m.Description,
+		Credits:                m.Credits,
+		Tags:                   m.Tags,
+		Vendor:                 m.Vendor,
+		IsDefault:              m.IsDefault,
+		SupportsReasoning:      supportsReason,
+		SupportsReasoningKnown: supportsReasonKnown,
+		SupportsToolCall:       m.SupportsTool,
+		OnlyReasoning:          m.OnlyReasoning,
+		MaxAllowedSize:         m.MaxAllowedSize,
+		CanDisableThinking:     m.Reasoning.CanDisableThinking,
+		ReasoningEffort:        m.Reasoning.Effort,
+		ReasoningSummary:       m.Reasoning.Summary,
 	}
 }
 
@@ -2344,7 +2564,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 		endpoint := c.chatBase(a) + fmt.Sprintf(enterpriseModelsPath, url.PathEscape(a.EnterpriseID))
 		ctx, cancel := context.WithTimeout(context.Background(), enterpriseModelsTimeout)
 		defer cancel()
-		req, err := newAccountRequest(ctx, a, http.MethodGet, endpoint, nil)
+		req, err := newAccountRequest(withWorkBuddyWire(ctx, c.desktopWireKind(wbWireFramework)), a, http.MethodGet, endpoint, nil)
 		if err != nil {
 			return 0, nil, "", err
 		}
@@ -2769,7 +2989,7 @@ func (c *Client) configFetchOnce(a *auth.Auth, base string, rt http.RoundTripper
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	req, err := newAccountRequest(ctx, a, http.MethodGet, base+"/v3/config", nil)
+	req, err := newAccountRequest(withWorkBuddyWire(ctx, c.desktopWireKind(wbWireFramework)), a, http.MethodGet, base+"/v3/config", nil)
 	if err != nil {
 		return configAttempt{err: err}
 	}
@@ -3321,7 +3541,7 @@ func (c *Client) DailyCheckin(a *auth.Auth) error {
 	var data json.RawMessage
 	err := c.retryBillingTransient(func() error {
 		var e error
-		data, e = c.authServiceJSON(a, http.MethodPost, checkinStatusPath, map[string]any{}, c.withDeviceToken(a))
+		data, e = c.authServiceJSON(a, http.MethodPost, checkinStatusPath, map[string]any{})
 		return e
 	})
 	var st struct {
@@ -3338,7 +3558,7 @@ func (c *Client) DailyCheckin(a *auth.Auth) error {
 	}
 	err = c.retryBillingTransient(func() error {
 		var e error
-		data, e = c.authServiceJSON(a, http.MethodPost, dailyCheckinPath, map[string]any{}, c.withDeviceToken(a))
+		data, e = c.authServiceJSON(a, http.MethodPost, dailyCheckinPath, map[string]any{})
 		return e
 	})
 	if err != nil {
@@ -3408,6 +3628,7 @@ func isAlreadyCheckinMsg(msg string) bool {
 	return false
 }
 
+// truncate 将上游错误正文压成单行再按 UTF-8 边界截断，避免 APISIX HTML 等多行回包把运行日志拆散。
 func truncate(s string, n int) string {
-	return logfmt.Truncate(s, n)
+	return logfmt.TruncateOneLine(s, n)
 }

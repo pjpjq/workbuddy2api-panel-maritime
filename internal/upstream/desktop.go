@@ -64,20 +64,23 @@ const (
 // 不受 user_agent 覆盖影响（同以前）。
 func (c *Client) desktopUA(a *auth.Auth) string { return c.defaultDaemonUA(a) }
 
-// 两域桌面端（macOS arm64）安装包 cli/product.json 的 commit 与 date（毫秒）：国内版 5.13.2、国际版
-// 5.13.4。上报事件按账号所在的域取：任务中心只对国内版个人号开放，每日活跃上报两域都发。配了
-// client_version 时版本号跟着变，这两项不变。
+// 两域桌面端安装包 cli/product.json 的 commit 与 date（毫秒）：国内版 5.13.2、国际版 5.13.4。
+// 国内版 Windows x64 5.13.2.46730741 实包核对：commit 同 macOS，date 为 2026-12-16T13:08:03.995Z。
 const (
 	desktopCommitCN          = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c"
-	desktopReleaseDateCN     = int64(1797425937652) // 2026-12-16T12:58:57.652Z
+	desktopReleaseDateCN     = int64(1797425937652) // macOS arm64: 2026-12-16T12:58:57.652Z
+	desktopReleaseDateCNWin  = int64(1797426483995) // Windows x64: 2026-12-16T13:08:03.995Z
 	desktopCommitGlobal      = "82cc282b2b5e822760b39059de5cc49f834915c5"
 	desktopReleaseDateGlobal = int64(1798102203497) // 2026-12-24T08:50:03.497Z
 )
 
-// desktopBuild 账号所在域的桌面端 commit 与发布时间。
-func desktopBuild(a *auth.Auth) (commit string, releaseDate int64) {
+// desktopBuildForPlatform 按账号域与设备平台返回桌面端 commit 与发布时间。
+func desktopBuildForPlatform(a *auth.Auth, platform string) (commit string, releaseDate int64) {
 	if a.IsGlobal() {
 		return desktopCommitGlobal, desktopReleaseDateGlobal
+	}
+	if platform == DevicePlatformWindows {
+		return desktopCommitCN, desktopReleaseDateCNWin
 	}
 	return desktopCommitCN, desktopReleaseDateCN
 }
@@ -85,17 +88,19 @@ func desktopBuild(a *auth.Auth) (commit string, releaseDate int64) {
 // desktopBase 桌面端 /v2/report 与 user-asset 走 chatBase（国内版 www.workbuddy.cn）。
 func (c *Client) desktopBase(a *auth.Auth) string { return c.chatBase(a) }
 
-// 上报事件里的设备信息按 macOS 版官方客户端（对照的两个安装包都是 darwin-arm64；用户 10-20
+// 上报事件里的设备信息按 macOS 版官方客户端（对照的安装包都是 darwin-arm64；用户 10-20
 // 定按 macOS 对齐）。官方由事件处理器从本机取（os.platform()、arch()、release()、cpus()、
-// totalmem()），网关挑一台常见配置：Apple M2、8 核、16 GB、macOS 15.6（Darwin 24.6.0）。
-// macOS 版官方拿不到 qimei36（见 docs/official-client.md#登录），事件里不带。
+// totalmem()），网关按每个账号的稳定设备标识确定性派生一台真实的 Apple Silicon Mac 配置
+// （见 device_profile.go）；下方常量作为空种子兜底基准（Apple M2、8 核、16 GB、macOS 15.6 /
+// Darwin 24.6.0）。macOS 版官方拿不到 qimei36（见 docs/official-client.md#登录），事件里不带。
 const (
-	deviceOS        = "darwin"
-	deviceArch      = "arm64"
-	deviceOSRelease = "24.6.0"
-	deviceCPUModel  = "Apple M2"
-	deviceCPUCores  = 8
-	deviceMemoryGB  = 16
+	deviceOS               = "darwin"
+	deviceArch             = "arm64"
+	deviceOSRelease        = "24.6.0"
+	deviceOSProductVersion = "15.6"
+	deviceCPUModel         = "Apple M2"
+	deviceCPUCores         = 8
+	deviceMemoryGB         = 16
 )
 
 // eventReportDelay 官方上报服务攒 2 秒发一批（FIRE_DELAY），发送时按 now - timestamp 算
@@ -104,7 +109,11 @@ const eventReportDelay = 2000
 
 // deviceDigest 由 uid 与用途稳定派生的摘要：同一账号每次相同，模拟固定设备。
 func deviceDigest(a *auth.Auth, salt string) []byte {
-	sum := sha256.Sum256([]byte(salt + ":" + a.UID))
+	uid := ""
+	if a != nil {
+		uid = a.UID
+	}
+	sum := sha256.Sum256([]byte(salt + ":" + uid))
 	return sum[:16]
 }
 
@@ -113,10 +122,59 @@ func formatUUID(b []byte) string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// uuid36Re 标准 36 位小写 UUID（8-4-4-4-12），用于判断持久化 device_id 能否直接作为 macOS IOPlatformUUID 大写形式。
+var uuid36Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 // desktopMachineID 桌面端的 machineId：官方 macOS 版取 ioreg 的 IOPlatformUUID（machineIdSync），
-// 是大写的 UUID。
+// 是大写的 UUID。若凭证已落盘 36 位 UUID 形态的 device_id（登录 /auth/state 时生成并持久化），
+// 直接取其大写形式以与 X-Device-Id（IOPlatformUUID.toLowerCase()）严格同源；缺失时按 UID 稳定派生。
 func desktopMachineID(a *auth.Auth) string {
+	if a != nil {
+		if id := strings.ToLower(strings.TrimSpace(a.DeviceIDValue())); uuid36Re.MatchString(id) {
+			return strings.ToUpper(id)
+		}
+	}
 	return strings.ToUpper(formatUUID(deviceDigest(a, "machine")))
+}
+
+// desktopMachineIDForPlatform 按设备平台返回 machineId：
+// macOS 为大写 UUID（ioreg IOPlatformUUID），Windows 为小写 UUID（注册表 MachineGuid）。
+func desktopMachineIDForPlatform(a *auth.Auth, platform string) string {
+	id := desktopMachineID(a)
+	if platform == DevicePlatformWindows {
+		return strings.ToLower(id)
+	}
+	return id
+}
+
+// AccountDeviceID 返回账号的稳定小写设备标识（X-Device-Id / X-Channel-Device-Id）：
+// 优先使用凭证里落盘的 device_id（登录 /auth/state 时生成并持久化），缺失时回落为按 UID 派生的
+// 小写 UUID（对齐官方 macOS getStableDeviceId 的 IOPlatformUUID.toLowerCase()）。
+func AccountDeviceID(a *auth.Auth) string {
+	if a == nil {
+		return ""
+	}
+	if id := strings.ToLower(strings.TrimSpace(a.DeviceIDValue())); isValidDeviceID(id) {
+		return id
+	}
+	if strings.TrimSpace(a.UID) == "" {
+		return ""
+	}
+	return strings.ToLower(desktopMachineID(a))
+}
+
+// isValidDeviceID 对齐官方 getStableDeviceId 的字符与长度约束（8–64 位小写字母、数字或连字符）。
+func isValidDeviceID(id string) bool {
+	if len(id) < 8 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // cliSessionID 内置 CLI 事件的 sessionId：官方是 CLI 进程启动时随机生成的 v4 UUID，网关按账号
@@ -165,7 +223,8 @@ func rendererEvent(ev DesktopEvent) DesktopEvent {
 // buddyId / buddyName、expKeys，以及 5.9.3 新加的 oneId（账号绑了 BuddyOne 才有）。
 func (c *Client) eventFingerprint(a *auth.Auth, sessionID string) map[string]any {
 	ver := c.clientVersion(a)
-	commit, released := desktopBuild(a)
+	prof := c.accountDeviceProfile(a)
+	commit, released := desktopBuildForPlatform(a, prof.Platform)
 	fp := map[string]any{
 		"timestamp":    time.Now().UnixMilli() - eventReportDelay,
 		"reportDelay":  eventReportDelay,
@@ -179,16 +238,16 @@ func (c *Client) eventFingerprint(a *auth.Auth, sessionID string) map[string]any
 		"ideName":      "WorkBuddy",
 		"ideType":      "WorkBuddy",
 		"ideVersion":   ver,
-		"machineId":    desktopMachineID(a),
+		"machineId":    desktopMachineIDForPlatform(a, prof.Platform),
 		"sessionId":    sessionID,
 		"extName":      "workbuddy-desktop",
 		"extVersion":   ver,
-		"os":           deviceOS,
-		"arch":         deviceArch,
-		"osVersion":    deviceOSRelease,
-		"cpuModel":     deviceCPUModel,
-		"cpuCores":     deviceCPUCores,
-		"memorySize":   deviceMemoryGB,
+		"os":           prof.nodeOS(),
+		"arch":         prof.nodeArch(),
+		"osVersion":    prof.DarwinRelease,
+		"cpuModel":     prof.CPUModel,
+		"cpuCores":     prof.CPUCores,
+		"memorySize":   prof.MemoryGB,
 	}
 	if a.IsEnterprise() {
 		fp["enterpriseId"] = a.EnterpriseID
@@ -227,7 +286,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 		return err
 	}
 	doOnce := func() (string, error) {
-		req, err := newAccountRequest(context.Background(), a, http.MethodPost, c.desktopBase(a)+desktopReportPath, bytes.NewReader(raw))
+		req, err := newAccountRequest(withWorkBuddyWire(context.Background(), c.desktopWireKind(wbWireFramework)), a, http.MethodPost, c.desktopBase(a)+desktopReportPath, bytes.NewReader(raw))
 		if err != nil {
 			return "", err
 		}
@@ -360,7 +419,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	if err != nil {
 		return err
 	}
-	req, err := newAccountRequest(context.Background(), a, http.MethodPost, c.desktopBase(a)+desktopAppearanceSet, bytes.NewReader(raw))
+	req, err := newAccountRequest(withWorkBuddyWire(context.Background(), c.desktopWireKind(wbWireFramework)), a, http.MethodPost, c.desktopBase(a)+desktopAppearanceSet, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -396,7 +455,7 @@ func (c *Client) AppearanceThemes(a *auth.Auth) ([]AppearanceTheme, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := newAccountRequest(context.Background(), a, http.MethodPost, c.desktopBase(a)+desktopAppearanceResources, bytes.NewReader(raw))
+	req, err := newAccountRequest(withWorkBuddyWire(context.Background(), c.desktopWireKind(wbWireFramework)), a, http.MethodPost, c.desktopBase(a)+desktopAppearanceResources, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -481,7 +540,7 @@ func DesktopAppearanceApplyEvent(theme AppearanceTheme, edition string) DesktopE
 // 网页靠 Cookie 认人，这里用同一个账号的网页登录态（见 websession.go），不带 Authorization，
 // 其余网页不发的头（X-User-Id、X-Client-Platform、X-Requested-With、X-Product）都不带。
 func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, elementName string) error {
-	ua := c.webUserAgent()
+	ua := c.webUserAgentFor(a)
 	osName, osVersion := webOSFromUA(ua)
 	now := time.Now().UnixMilli()
 	// 官网前端的上报（W4 + report）：公共参数 os / osVersion 由 UA 解析，sessionId 是
@@ -500,7 +559,7 @@ func (c *Client) ReportWebEvent(a *auth.Auth, eventCode, pageURL, elementID, ele
 		return err
 	}
 	build := func() (*http.Request, error) {
-		req, err := newAccountRequest(context.Background(), a, http.MethodPost, c.webBase(a)+"/v2/report", bytes.NewReader(raw))
+		req, err := newAccountRequest(withWorkBuddyWire(context.Background(), wbWireBrowser), a, http.MethodPost, c.webBase(a)+"/v2/report", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
@@ -714,7 +773,7 @@ func (c *Client) marketExpertList(a *auth.Auth, expertType, keyword string, page
 	if err != nil {
 		return nil, err
 	}
-	req, err := newAccountRequest(context.Background(), a, http.MethodPost, c.chatBase(a)+"/portal/operation-platform/market/expert/list", bytes.NewReader(raw))
+	req, err := newAccountRequest(withWorkBuddyWire(context.Background(), c.desktopWireKind(wbWireFramework)), a, http.MethodPost, c.chatBase(a)+"/portal/operation-platform/market/expert/list", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}

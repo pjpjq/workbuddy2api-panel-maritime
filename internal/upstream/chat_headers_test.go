@@ -7,7 +7,10 @@ package upstream
 import (
 	"net/http"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
 )
@@ -52,7 +55,8 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 				"X-Agent-Type":      "main",
 				"X-Agent-Runtime":   "local-agent",
 				"X-Agent-Core":      "agent-cli",
-				"X-Feature-Module":  "",
+				"X-Feature-Module":  "local-task",
+				"X-Auth-Method":     "bearer",
 				"X-Agent-Purpose":   "conversation",
 				"X-Private-Data":    "true",
 				"X-Product":         "SaaS",
@@ -72,15 +76,17 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 			}
 			for k, v := range want {
 				got, present := req.Header.Get(k), len(req.Header.Values(k)) > 0
-				// X-Feature-Module 官方发空值头：值为空但仍要存在。
-				wantPresent := v != "" || k == "X-Feature-Module"
+				wantPresent := v != ""
 				if got != v || present != wantPresent {
 					t.Errorf("%s = %q（发了=%v），want %q（发了=%v）", k, got, present, v, wantPresent)
 				}
 			}
+			if req.Header.Get("X-Userinfo") == "" {
+				t.Error("X-Userinfo 必发")
+			}
 			for _, k := range []string{
 				"Origin", "Referer", "Accept-Language", "X-CodeBuddy-Request", "X-Machine-ID", "X-Session-ID",
-				"X-No-Enterprise-Id", "X-No-Department-Info", "X-No-User-Id", "X-No-Authorization", "X-Root-Request-ID",
+				"X-No-Enterprise-Id", "X-No-Department-Info", "X-No-User-Id", "X-No-Authorization",
 				"X-Refresh-Token", "X-Expert-Id", "X-Device-Token", "X-Moderation-Type",
 			} {
 				if v := req.Header.Values(k); len(v) > 0 {
@@ -89,6 +95,16 @@ func TestChatHeadersOfficialShape(t *testing.T) {
 			}
 			if req.Header.Get("User-Agent") == "" {
 				t.Error("User-Agent 必发")
+			}
+			bag := req.Header.Get("baggage")
+			convID := req.Header.Get("X-Conversation-ID")
+			turnID := req.Header.Get("X-Conversation-Request-ID")
+			if req.Header.Get("X-Root-Request-ID") != turnID {
+				t.Errorf("X-Root-Request-ID = %q, want %q", req.Header.Get("X-Root-Request-ID"), turnID)
+			}
+			if !strings.HasPrefix(bag, "buddyId=,buddyName=,workbuddy.prompt_request_id="+turnID+",workbuddy.client_send_time=") ||
+				!strings.HasSuffix(bag, ",codebuddy.session_id="+convID+",workbuddy.client_platform=pc,codebuddy.conversation_request_id="+turnID+",x-agent-intent=craft") {
+				t.Errorf("baggage = %q，与会话/轮次头不匹配（conv=%q turn=%q）", bag, convID, turnID)
 			}
 		})
 	}
@@ -186,7 +202,7 @@ func TestChatHeadersSDKHeaders(t *testing.T) {
 	for _, k := range []string{
 		"X-Stainless-Retry-Count", "X-Stainless-Timeout", "X-Stainless-Lang", "X-Stainless-Package-Version",
 		"X-Stainless-OS", "X-Stainless-Arch", "X-Stainless-Runtime", "X-Stainless-Runtime-Version",
-		"X-Client-Version", "X-Client-Platform", "X-Client-Product", "X-Feature-Module",
+		"X-Client-Version", "X-Client-Platform", "X-Client-Product", "X-Feature-Module", "X-Auth-Method", "X-Userinfo", "X-Root-Request-ID", "baggage",
 	} {
 		if v := req.Header.Values(k); len(v) > 0 {
 			t.Errorf("SaaS 旧行为不应发 %s，实际 %q", k, v)
@@ -250,5 +266,59 @@ func TestChatHeadersTraceContext(t *testing.T) {
 		if req.Header.Get("X-B3-TraceId") != tc.turn {
 			t.Errorf("%s: X-B3-TraceId = %q", tc.name, req.Header.Get("X-B3-TraceId"))
 		}
+	}
+}
+
+// TestChatHeadersBaggage 对话请求 W3C baggage 对齐官方桌面端 5.13.x（node.js + codebuddy-lite-wb.mjs）：
+//   - 标准 32 位小写 hex 轮次 ID 时按官方顺序带 7 项（含 workbuddy.prompt_request_id）；
+//   - 非 32 位小写 hex 轮次 ID 时按 toHarnessPromptMeta 省略 workbuddy.prompt_request_id，其余按
+//     encodeURIComponent 编码；
+//   - ClientSendTime<=0 自动取当前毫秒时间戳；超 8192 字节上限跳过。
+func TestChatHeadersBaggage(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://x/", nil)
+	(&Client{}).ChatHeaders(req, cnAuth(), "", ChatMeta{
+		ConversationID:        "01930000-0000-7000-8000-000000000001",
+		ConversationRequestID: "0123456789abcdef0123456789abcdef",
+		ClientSendTime:        1798263841234,
+	})
+	want := "buddyId=,buddyName=,workbuddy.prompt_request_id=0123456789abcdef0123456789abcdef,workbuddy.client_send_time=1798263841234,codebuddy.session_id=01930000-0000-7000-8000-000000000001,workbuddy.client_platform=pc,codebuddy.conversation_request_id=0123456789abcdef0123456789abcdef,x-agent-intent=craft"
+	if got := req.Header.Get("baggage"); got != want {
+		t.Fatalf("baggage =\n  %q\nwant:\n  %q", got, want)
+	}
+
+	// 非 32 位小写 hex（含大写或自定义串）与特殊字符编码（空格必须 %20，非 +）。
+	req2, _ := http.NewRequest(http.MethodPost, "https://x/", nil)
+	(&Client{}).ChatHeaders(req2, globalAuth(), "", ChatMeta{
+		ConversationID:        "conv 1,a=b;中",
+		ConversationRequestID: "0123456789ABCDEF0123456789abcdef",
+		ClientSendTime:        1798263841999,
+	})
+	want2 := "buddyId=,buddyName=,workbuddy.client_send_time=1798263841999,codebuddy.session_id=conv%201%2Ca%3Db%3B%E4%B8%AD,workbuddy.client_platform=pc,codebuddy.conversation_request_id=0123456789ABCDEF0123456789abcdef,x-agent-intent=craft"
+	if got := req2.Header.Get("baggage"); got != want2 {
+		t.Fatalf("特殊字符 baggage =\n  %q\nwant:\n  %q", got, want2)
+	}
+
+	// ClientSendTime<=0 自动填当前毫秒时间戳。
+	before := time.Now().UnixMilli()
+	req3, _ := http.NewRequest(http.MethodPost, "https://x/", nil)
+	(&Client{}).ChatHeaders(req3, cnAuth(), "", ChatMeta{})
+	after := time.Now().UnixMilli()
+	var ts int64
+	for _, part := range strings.Split(req3.Header.Get("baggage"), ",") {
+		if v, ok := strings.CutPrefix(part, "workbuddy.client_send_time="); ok {
+			var err error
+			ts, err = strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				t.Fatalf("解析 workbuddy.client_send_time 失败: %q (%v)", v, err)
+			}
+		}
+	}
+	if ts < before || ts > after {
+		t.Errorf("workbuddy.client_send_time = %d，应在 [%d, %d]", ts, before, after)
+	}
+
+	// 超过 W3C 8192 字节上限时跳过不发。
+	if got := buildChatBaggage(strings.Repeat("a", maxBaggageBytes), "0123456789abcdef0123456789abcdef", 1); got != "" {
+		t.Errorf("超长 baggage 应为空，实际 len=%d", len(got))
 	}
 }

@@ -6,16 +6,16 @@
 // 写入是深合并 + 原子替换，表单只提交它管理的键，未知键原样保留。
 // 「日志留存」分组每类一张卡片，页脚显示这类日志现在的占用并能清空（见 StoreFooter）。
 import { useMemo, useState } from 'react'
-import { Eye, EyeSlash } from '@gravity-ui/icons'
+import { Eye, EyeSlash, ShieldCheck } from '@gravity-ui/icons'
 import {
   Button, Card, Chip, Description, FieldError, Input, InputGroup, Label, ListBox, NumberField, Select, Switch, Tabs,
   TextField, toast,
 } from '@heroui/react'
 import { useQueryClient } from '@tanstack/react-query'
-import { useBlocker } from '@tanstack/react-router'
+import { getRouteApi, useBlocker, useNavigate } from '@tanstack/react-router'
 import { post, setKey } from '../../lib/api'
 import {
-  ALL_FIELDS, CONFIG_TABS, changedFields, fromForm, tabOfField, toForm, validateField, type FieldDef, type FormValues,
+  ALL_FIELDS, CONFIG_TABS, changedFields, fromForm, tabOfField, toForm, validateField, type ConfigTabId, type FieldDef, type FormValues,
 } from '../../lib/config'
 import { toastError } from '../../lib/hooks'
 import { useHasProviderData, qk, useConfig, useLogStorage } from '../../lib/queries'
@@ -23,7 +23,11 @@ import type { SaveConfigResp } from '../../lib/types'
 import { BusyButton, Confirm, Loaded } from '../../components/Feedback'
 import { FloatingActionBar } from '../../components/FloatingActionBar'
 import { InfoTip } from '../../components/Panel'
+import { AntiRiskPresetModal } from './AntiRiskPresetModal'
+import { DeviceTokenCard } from './DeviceTokenCard'
 import { StoreFooter } from './StoreFooter'
+
+const configRouteApi = getRouteApi('/config')
 
 export function ConfigPage() {
   const query = useConfig()
@@ -37,23 +41,37 @@ export function ConfigPage() {
 function ConfigForm({ path, config }: { path?: string; config: Record<string, unknown> }) {
   const multiPlatform = useHasProviderData()
   const qc = useQueryClient()
+  const navigate = useNavigate()
   const base = useMemo(() => toForm(config), [config])
+  const { tab: searchTab } = configRouteApi.useSearch()
+  const tab: ConfigTabId = searchTab ?? 'service'
   const [edits, setEdits] = useState<FormValues>({})
-  const [tab, setTab] = useState('service')
   const [saving, setSaving] = useState(false)
+  const [presetOpen, setPresetOpen] = useState(false)
   const storage = useLogStorage(tab === 'logs')
   const values = { ...base, ...edits }
   const changed = changedFields(base, values)
   const errors = Object.fromEntries(ALL_FIELDS.map((f) => [f.name, validateField(f, values[f.name])]))
   const set = (name: string, v: string | boolean) => setEdits((e) => ({ ...e, [name]: v }))
 
-  // 有没保存的改动时离开配置页，先问一句
-  const blocker = useBlocker({ shouldBlockFn: () => changed.length > 0, withResolver: true, enableBeforeUnload: () => changed.length > 0 })
+  // 有没保存的改动时离开配置页，先问一句；同页切换配置标签不算离开
+  const blocker = useBlocker({
+    shouldBlockFn: ({ current, next }) => {
+      if (changed.length === 0) return false
+      const isTabSwitch = current.routeId === '/config' && next.routeId === '/config' && current.search?.tab !== next.search?.tab
+      return !isTabSwitch
+    },
+    withResolver: true,
+    enableBeforeUnload: () => changed.length > 0,
+  })
 
   const save = async () => {
     const bad = ALL_FIELDS.find((f) => errors[f.name])
     if (bad) {
-      setTab(tabOfField(bad.name) ?? tab)
+      const badTab = tabOfField(bad.name)
+      if (badTab && badTab !== tab) {
+        void navigate({ to: '/config', search: { tab: badTab }, replace: true })
+      }
       toast.danger('「' + bad.label + '」' + errors[bad.name])
       return
     }
@@ -73,6 +91,11 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
       void qc.invalidateQueries({ queryKey: qk.logStorage })
       // 改了检查更新开关或更新通道，侧栏提醒和版本信息弹窗跟着变
       void qc.invalidateQueries({ queryKey: qk.version })
+      // 改了官方公告开关，顶栏角标与公告弹窗跟着变
+      void qc.invalidateQueries({ queryKey: qk.announcements })
+      // 改了外部设备令牌路径，状态卡与账号详情跟着重读
+      void qc.invalidateQueries({ queryKey: qk.deviceToken })
+      void qc.invalidateQueries({ queryKey: ['account_device_token'] })
     } catch (e) {
       toastError(e, '保存失败：')
     } finally {
@@ -85,11 +108,16 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
 
   return (
     <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void save() }}>
-      {(path || multiPlatform) && <div className="flex flex-wrap items-center gap-1">
-        {path && <p className="break-all text-sm text-muted">配置文件：<span className="font-mono">{path}</span></p>}
-        {multiPlatform && <InfoTip label="配置适用范围">服务、鉴权、日志和客户端密钥适用于全部平台；签到排程同时覆盖 WorkBuddy 与 Trae 国内版，保活排程同时覆盖 WorkBuddy 与商汤小浣熊。积分保底、成长任务与跨域成本策略为 WorkBuddy 专属。Trae／Qoder／商汤小浣熊的暂停、分组、优先级、代理、模型限制及测活模型在账号设置中修改。</InfoTip>}
-      </div>}
-      <Tabs selectedKey={tab} onSelectionChange={(k) => setTab(String(k))}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1">
+          {path && <p className="break-all text-sm text-muted">配置文件：<span className="font-mono">{path}</span></p>}
+          {multiPlatform && <InfoTip label="配置适用范围">服务、鉴权、日志和客户端密钥适用于全部平台；签到排程同时覆盖 WorkBuddy 与 Trae 国内版，保活排程同时覆盖 WorkBuddy 与商汤小浣熊。积分保底、成长任务与跨域成本策略为 WorkBuddy 专属。Trae／Qoder／商汤小浣熊的暂停、分组、优先级、代理、模型限制及测活模型在账号设置中修改。</InfoTip>}
+        </div>
+        <Button size="sm" variant="secondary" onPress={() => setPresetOpen(true)}>
+          <ShieldCheck />防风控保守预设
+        </Button>
+      </div>
+      <Tabs selectedKey={tab} onSelectionChange={(k) => void navigate({ to: '/config', search: { tab: k as ConfigTabId }, replace: true })}>
         <Tabs.ListContainer>
           <Tabs.List aria-label="配置分组">
             {CONFIG_TABS.map((t) => (
@@ -107,6 +135,7 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
           return (
             <Tabs.Panel key={t.id} id={t.id} className="pt-4">
               <div className={`grid gap-4 ${twoUp ? 'md:grid-cols-2' : ''}`}>
+                {t.id === 'upstream' && <DeviceTokenCard active={tab === 'upstream'} />}
                 {t.sections.map((s, i) => (
                   <Card key={s.title ?? i} className="gap-4">
                     {s.title && <Card.Header><Card.Title>{s.title}</Card.Title></Card.Header>}
@@ -141,6 +170,16 @@ function ConfigForm({ path, config }: { path?: string; config: Record<string, un
         <Button size="sm" variant="secondary" isDisabled={changed.length === 0 || saving} onPress={() => setEdits({})}>放弃修改</Button>
         <BusyButton type="submit" size="sm" variant="primary" busy={saving} isDisabled={changed.length === 0}>保存配置</BusyButton>
       </FloatingActionBar>
+
+      <AntiRiskPresetModal
+        open={presetOpen}
+        values={values}
+        onClose={() => setPresetOpen(false)}
+        onApply={(patch, count) => {
+          setEdits((e) => ({ ...e, ...patch }))
+          toast.info(`已将 ${count} 项防风控保守预设填入草稿，可在各标签页核对微调后点击底部「保存配置」`)
+        }}
+      />
 
       <Confirm
         open={blocker.status === 'blocked'}

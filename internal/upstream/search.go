@@ -23,14 +23,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/logfmt"
 	"github.com/yreidev/workbuddy2api-panel/internal/session"
 )
 
@@ -119,16 +123,54 @@ func (c *Client) Search(ctx context.Context, a *auth.Auth, q SearchQuery, meta C
 
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
-	req, err := newAccountRequest(ctx, a, http.MethodPost, c.chatBase(a)+searchPath, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
 	if meta.ConversationID == "" {
 		meta.ConversationID = session.NewUUIDv7()
 	}
-	c.searchHeaders(req, a, meta)
-	resp, err := doDecoded(c.HTTP, req)
+	targetURL := c.chatBase(a) + searchPath
+	hreq, err := newAccountRequest(ctx, a, http.MethodPost, targetURL, nil)
 	if err != nil {
+		return nil, err
+	}
+	c.searchHeaders(hreq, a, meta)
+	header := hreq.Header
+
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		var reused, wroteOK, gotFirstByte atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GetConn: func(string) {
+				reused.Store(false)
+				wroteOK.Store(false)
+				gotFirstByte.Store(false)
+			},
+			GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wroteOK.Store(true)
+				}
+			},
+			GotFirstResponseByte: func() { gotFirstByte.Store(true) },
+		}
+		req, reqErr := newAccountRequest(withWorkBuddyWire(httptrace.WithClientTrace(ctx, trace), c.desktopWireKind(wbWireUndiciFetch)), a, http.MethodPost, targetURL, bytes.NewReader(body))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header = header.Clone()
+		start := time.Now()
+		resp, err = doDecoded(c.HTTP, req)
+		if err == nil {
+			break
+		}
+		elapsed := time.Since(start)
+		if cerr := ctx.Err(); cerr != nil && errors.Is(err, cerr) {
+			return nil, fmt.Errorf("search: %w", err)
+		}
+		closeIdleForAccount(c.HTTP.Transport, a.UID)
+		if attempt == 0 && ctx.Err() == nil && shouldRetryStaleReusedConn(err, reused.Load(), wroteOK.Load(), gotFirstByte.Load(), elapsed) {
+			log.Printf("WARN: [upstream] search acct=%s: reused idle conn failed (%s), retrying once on fresh connection",
+				logfmt.Label(a.UID, a.Nickname), logfmt.MaskIPs(err.Error()))
+			continue
+		}
 		return nil, fmt.Errorf("search: %w", err)
 	}
 	defer resp.Body.Close()
@@ -190,13 +232,15 @@ func httpURL(s string) bool {
 }
 
 // searchHeaders 官方 WebSearch 工具的请求头。和对话不同：没有 X-Domain、企业头、X-Agent-Type、
-// X-Private-Data、X-Agent-Purpose、X-Stainless-*、链路头，也不带设备令牌（官方只加在模型请求上）；
+// X-Private-Data、X-Agent-Purpose、X-Stainless-*、链路头与 baggage；
 // UA 是 `CLI/<桌面端版本>`（工具自己拼的，不是请求框架那个三段的）。
 //   - X-Agent-Intent 取会话的模式，桌面端没设时是 craft；X-Agent-Runtime 同对话（见 agentRuntime）。
 //   - 会话 id、轮次 id 同这一轮的对话；X-Conversation-Message-ID 与 X-Request-ID 是同一个新生成的
 //     去连字符 UUID v7。
 //   - X-Department-Info 总是带，账号没有部门全名时是空值。官方另在腾讯内网版（IOA）上加企业头、
 //     在专家会话里加专家头，SaaS 的普通搜索都没有。
+//   - X-Device-Token：内置 CLI 2.185.0（5.13.x）的 buildSearchRequest 会从
+//     requestOptions.internalModelRequestHeaders 透传 x-device-token；网关在配置了 device_token 时照发。
 //   - Accept-Language、Sec-Fetch-Mode、Accept-Encoding 是 Node 内置 fetch 自己补的（同网页登录码请求）。
 //
 // upstream.user_agent 照样整体覆盖 UA；client_name 配成 SaaS 时不带 X-IDE-*，同对话。
@@ -231,6 +275,7 @@ func (c *Client) searchHeaders(req *http.Request, a *auth.Auth, meta ChatMeta) {
 	h.Set("X-User-Id", a.UID)
 	h.Set("X-Department-Info", a.DepartmentValue())
 	c.injectClientIdentity(req, a)
+	c.injectDeviceToken(req, a)
 	h.Set("Accept-Language", "*")
 	h.Set("Sec-Fetch-Mode", "cors")
 	h.Set("Accept-Encoding", acceptEncodingNodeFetch)

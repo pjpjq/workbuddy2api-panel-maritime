@@ -4,13 +4,15 @@
   "auth_dir": "./auths",
   "state_file": "./data/state.json",
   "dns_servers": [],
+  "debug": false,
   "server": {
     "read_timeout": "300s"
   },
   "panel": {
     "package_detail_limit": 5,
     "update_check": true,
-    "update_channel": "stable"
+    "update_channel": "stable",
+    "announcements": true
   },
   "logging": {
     "request_archive_enabled": true,
@@ -40,6 +42,8 @@
     "keepalive_hours": [22],
     "blackcat_hours": [23],
     "checkin_enabled": true,
+    "checkin_spread": false,
+    "checkin_on_add": false,
     "growth_enabled": true,
     "travel_enabled": true,
     "activity_enabled": true,
@@ -49,7 +53,10 @@
     "balance_refresh_minutes": 5,
     "liveness_enabled": true,
     "liveness_minutes": 30,
+    "session_heartbeat_enabled": true,
+    "session_heartbeat_minutes": 30,
     "keepalive_renew_before": "168h",
+    "keepalive_account_delay": "0",
     "task_slot_jitter": "5m",
     "task_kind_stagger": "10s",
     "task_account_delay": "2s",
@@ -71,6 +78,8 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
+    "device_platform": "macos",
+    "device_token_max_age": "0",
     "passthrough_ip": false,
     "model_optimization": false,
     "tls_fingerprint": true
@@ -114,11 +123,14 @@
   "session_sticky": {
     "enabled": true,
     "ttl": "30m",
-    "gc_interval": "5m"
+    "gc_interval": "5m",
+    "max_per_account": 0
   },
   "model_routes": [],
   "models": {
     "hidden": [],
-    "blocked": []
+    "blocked": [],
+    "visible_mode": "all",
+    "visible": []
   }
 }

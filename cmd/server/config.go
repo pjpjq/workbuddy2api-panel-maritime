@@ -23,6 +23,7 @@ import (
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/prompt"
 	"github.com/yreidev/workbuddy2api-panel/internal/targets"
+	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
 
 // Config 顶层配置。
@@ -35,6 +36,11 @@ type Config struct {
 	// DNSServers 出站解析只问这几台 DNS 服务器（IP 或 IP:端口，没写端口用 53），按顺序试；空 = 系统解析器。
 	// 用在没有 /etc/resolv.conf 的环境（Android、精简容器）。WB2A_DNS（逗号分隔）覆盖。需重启。
 	DNSServers []string `json:"dns_servers,omitempty"`
+
+	// Debug 调试模式：额外输出排查用诊断日志（带 "DEBUG: " 前缀：选号、上游响应头耗时、
+	// 流首帧/结束、空闲看门狗掐流、取消来源等）。只打时序、计数、状态与取消来源，绝不
+	// 打印提示词、响应正文、请求头或令牌。默认 false；WB2A_DEBUG=1 覆盖。热生效。
+	Debug bool `json:"debug"`
 
 	// ModelRoutes 模型路由：按顺序匹配规则（只认 * 通配，不区分大小写），映射到单个 target 或按顺序兜底的 targets 候选池。
 	// 默认仅改写上游目录里没有的名字，开启 override_catalog 后目录已有同名模型也按本条调度；显式渠道前缀请求仅在规则 match 也显式写了前缀时才匹配。缺省为空（不路由），热生效。
@@ -49,6 +55,12 @@ type Config struct {
 		// 支持 * 通配、不区分大小写。该渠道下所有存量及新增账号均不接匹配模型；开启跨域负载均衡发裸名时
 		// 会自动避开被屏蔽的域。缺省为空。热生效。
 		Blocked []string `json:"blocked"`
+		// VisibleMode 控制 GET /v1/models 的全局对外展示模式："all"（缺省，全量展示）或
+		// "whitelist"（仅展示命中 models.visible 的条目）。仅控制列表展示，不拦截点名调用或路由转发。热生效。
+		VisibleMode string `json:"visible_mode"`
+		// Visible 白名单模式下允许在 GET /v1/models 中对外展示的模型或通配模式（支持 * 通配、不区分大小写，
+		// 匹配最终对外 id，含精确路由别名、跨域裸名与带渠道前缀的模型）。仅在 visible_mode="whitelist" 时生效。热生效。
+		Visible []string `json:"visible"`
 	} `json:"models"`
 
 	Panel struct {
@@ -60,6 +72,9 @@ type Config struct {
 		// UpdateChannel 更新通道（见 livecfg.UpdateChannel*）："stable" 仅正式版（缺省），
 		// "prerelease" 包含预发布版（alpha / beta / rc）。热生效（经 livecfg 快照）。
 		UpdateChannel string `json:"update_channel"`
+		// Announcements 每 15 分钟读取一次官方公告（主源 GitHub Raw，备用 jsDelivr），有新公告时面板弹窗提醒；缺省 true。
+		// 热生效（经 livecfg 快照）。
+		Announcements bool `json:"announcements"`
 	} `json:"panel"`
 
 	Logging struct {
@@ -139,7 +154,12 @@ type Config struct {
 		//   - 开关与取值解耦：禁用时仍保留用户显式配的小时，重新启用无需补配。
 		//   - 无需猜测哨兵（[-1] 之类），非法小时一律报错并提示改用本开关。
 		// 旧 config 里的该键因 JSON 未知字段而自然忽略，不报错。
-		CheckinEnabled   bool `json:"checkin_enabled"`   // 缺省 true；false = 关签到
+		CheckinEnabled bool `json:"checkin_enabled"` // 缺省 true；false = 关签到
+		CheckinSpread  bool `json:"checkin_spread"`  // 默认关闭；开启后将个人号分散到不同签到时点
+		// CheckinOnAdd 面板添加 / 导入账号完成后是否立即触发一次每日签到（缺省 false）。
+		// 默认关闭：新号入池后不再立刻紧接着发签到请求，交由定时签到错峰执行；
+		// 手动单号签到、余额查询与国际版注册/试用激活不受影响。热生效。
+		CheckinOnAdd     bool `json:"checkin_on_add"`
 		TravelEnabled    bool `json:"travel_enabled"`    // 缺省 true；false = 完全停猫猫旅行
 		ActivityEnabled  bool `json:"activity_enabled"`  // 缺省 true；false = 停活跃上报
 		KeepaliveEnabled bool `json:"keepalive_enabled"` // 缺省 true；false = 关 token 保活
@@ -172,10 +192,19 @@ type Config struct {
 		LivenessEnabled bool `json:"liveness_enabled"` // 缺省 true；false = 关闭
 		LivenessMinutes int  `json:"liveness_minutes"` // 缺省 30；<=0 回落 30
 
+		// 桌面端会话上报与心跳：登录后发一次 sessions/report，随后按周期发 sessions/heartbeat
+		// （尊重服务端返回的 next_heartbeat_seconds，10s–3600s）；不轮换 refreshToken。热生效。
+		SessionHeartbeatEnabled bool `json:"session_heartbeat_enabled"` // 缺省 true；false = 关闭
+		SessionHeartbeatMinutes int  `json:"session_heartbeat_minutes"` // 缺省 30；<=0 回落 30
+
 		// KeepaliveRenewBefore 定时保活提前续期窗口（默认 "168h" = 7 天）：定时保活只刷新距过期不足该时长
 		// （或无到期时间）的账号，避免对 30 天有效期的 token 每天强制轮换；"0" = 每次定时保活都全量强制刷新。
 		// 面板手动「全部保活」不受此窗口限制。热生效。
 		KeepaliveRenewBefore string `json:"keepalive_renew_before"`
+		// KeepaliveAccountDelay Token 保活专用账号间大间隔（默认 "0" = 沿用 task_account_delay）：
+		// 大号池可单独设为 "3m" / "5m"，在账号间按此基础间隔 + task_account_jitter 错开续期，避免多号同秒
+		// 轮换 refreshToken 产生同相位关联，且脱离整点槽位异步跑、不阻塞后续定时任务。热生效。
+		KeepaliveAccountDelay string `json:"keepalive_account_delay"`
 
 		// 后台任务节流与随机抖动（全部热生效）：
 		//   - TaskSlotJitter：整点任务启动随机延迟上限（默认 "5m"，上限 "55m"，"0" = 准点）；余额刷新/定时测活每轮也叠加不超过自身间隔的随机抖动。
@@ -222,11 +251,18 @@ type Config struct {
 		// 桌面端（带 X-Agent-Purpose 与 X-IDE-*）；配 "SaaS" 还原旧行为：对话不带这几个头，
 		// 后台服务的请求不设 UA。X-Product 不受影响，固定为官方的 "SaaS"。
 		ClientName string `json:"client_name"`
-		// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底；空 = 不注入。官方只在签到请求上
-		// 带它，网关同样只在签到（和小程序接口）上带。每号 auth 文件的 device_token 键优先于本项。
+		// DeviceToken 设备令牌（X-Device-Token 头）静态全局兜底；空 = 不注入。
+		// 解析按实时源优先：按号推送 API > device_token_file（外部实时文件/按号目录）>
+		// 全局推送 API > 账号文件里的 device_token > 本项。未配置时不发，绝不伪造。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile device token 文件路径兜底（宿主落盘的桌面端 token，5 分钟读取缓存）。
+		// DeviceTokenFile 外部实时设备令牌路径（5 秒热读缓存，单文件上限 64 KiB，支持单文件与按号目录 <dir>/<uid>.txt）。
 		DeviceTokenFile string `json:"device_token_file"`
+		// DevicePlatform 全局默认出站设备画像平台："macos"（默认，Apple Silicon）或 "windows"（Windows x64，
+		// 适配 Windows / Linux Wine 外部 X-Device-Token 供票）；热生效。外部令牌若显式声明 platform 会按号优先覆盖。
+		DevicePlatform string `json:"device_platform"`
+		// DeviceTokenMaxAge 外部设备令牌最大有效期（默认 "0" = 关闭，超 5 分钟仅面板提示陈旧不丢弃）：
+		// 开启后（如 "5m"）依据 v3: 明文签发时刻与动态来源更新时间判定，超期即硬作废停发（宁缺毋滥，绝不回落旧缓存）。热生效。
+		DeviceTokenMaxAge string `json:"device_token_max_age"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// ModelOptimization 允许上游用对话做模型优化（默认 false）：false 时对话一律带
@@ -317,25 +353,31 @@ type Config struct {
 		Enabled    bool   `json:"enabled"`     // 默认 true
 		TTL        string `json:"ttl"`         // 会话绑定 TTL，默认 "30m"
 		GCInterval string `json:"gc_interval"` // 会话 GC 周期，默认 "5m"
+		// MaxPerAccount 单账号同时允许绑定的未过期活跃粘性会话数默认上限；0 = 不限制。
+		// 老会话 TTL 过期前不再向满额账号分配新会话；各账号可在面板详情或批量操作单独覆盖。热生效。
+		MaxPerAccount int `json:"max_per_account"`
 	} `json:"session_sticky"`
 
 	// 解析后
-	SoftRateDur             time.Duration `json:"-"`
-	SoftRateMaxDur          time.Duration `json:"-"`
-	BreakerCooldownDur      time.Duration `json:"-"`
-	BreakerCooldownMaxD     time.Duration `json:"-"`
-	DegradeCooldownDur      time.Duration `json:"-"`
-	DegradeCooldownMaxD     time.Duration `json:"-"`
-	SessionTTL              time.Duration `json:"-"`
-	SessionGCInterval       time.Duration `json:"-"`
-	BalanceRefreshInterval  time.Duration `json:"-"` // 0 = 不启动（enabled=false）
-	LivenessInterval        time.Duration `json:"-"` // 定时测活间隔；0 = 关闭（liveness_enabled=false）
-	KeepaliveRenewBeforeDur time.Duration `json:"-"` // 定时保活提前续期窗口；0 = 每次全量强制刷新
-	TaskSlotJitterDur       time.Duration `json:"-"` // 整点与周期任务随机启动抖动上限
-	TaskKindStaggerDur      time.Duration `json:"-"` // 同槽位多类任务错峰基础间隔
-	TaskAccountDelayDur     time.Duration `json:"-"` // 后台任务账号间基础间隔
-	TaskAccountJitterDur    time.Duration `json:"-"` // 后台任务账号间随机附加间隔上限
-	ExpiringSoonDur         time.Duration `json:"-"`
+	SoftRateDur              time.Duration `json:"-"`
+	SoftRateMaxDur           time.Duration `json:"-"`
+	BreakerCooldownDur       time.Duration `json:"-"`
+	BreakerCooldownMaxD      time.Duration `json:"-"`
+	DegradeCooldownDur       time.Duration `json:"-"`
+	DegradeCooldownMaxD      time.Duration `json:"-"`
+	SessionTTL               time.Duration `json:"-"`
+	SessionGCInterval        time.Duration `json:"-"`
+	BalanceRefreshInterval   time.Duration `json:"-"` // 0 = 不启动（enabled=false）
+	LivenessInterval         time.Duration `json:"-"` // 定时测活间隔；0 = 关闭（liveness_enabled=false）
+	SessionHeartbeatInterval time.Duration `json:"-"` // 桌面端会话心跳间隔；0 = 关闭（session_heartbeat_enabled=false）
+	KeepaliveRenewBeforeDur  time.Duration `json:"-"` // 定时保活提前续期窗口；0 = 每次全量强制刷新
+	KeepaliveAccountDelayDur time.Duration `json:"-"` // Token 保活专用账号间大间隔；0 = 沿用 task_account_delay
+	TaskSlotJitterDur        time.Duration `json:"-"` // 整点与周期任务随机启动抖动上限
+	TaskKindStaggerDur       time.Duration `json:"-"` // 同槽位多类任务错峰基础间隔
+	TaskAccountDelayDur      time.Duration `json:"-"` // 后台任务账号间基础间隔
+	TaskAccountJitterDur     time.Duration `json:"-"` // 后台任务账号间随机附加间隔上限
+	DeviceTokenMaxAgeDur     time.Duration `json:"-"` // 外部设备令牌超期硬作废阈值；0 = 关闭
+	ExpiringSoonDur          time.Duration `json:"-"`
 	// CostExploreIntervalDur 解析后的 costTier 探索窗口（issue #136）；0 = 关停。
 	CostExploreIntervalDur time.Duration `json:"-"`
 	// InFlightWaitDur 解析后的排队等空位上限；0 = 不等。
@@ -361,6 +403,7 @@ func Default() *Config {
 	c.Panel.PackageDetailLimit = 5
 	c.Panel.UpdateCheck = true
 	c.Panel.UpdateChannel = livecfg.UpdateChannelStable
+	c.Panel.Announcements = true
 	c.Logging.RequestArchiveEnabled = true
 	c.Logging.RequestRetentionDays = 7
 	c.Logging.RequestArchiveMaxMB = 100
@@ -393,12 +436,17 @@ func Default() *Config {
 	c.Schedule.BalanceRefreshMinutes = 5
 	c.Schedule.LivenessEnabled = true
 	c.Schedule.LivenessMinutes = 30
+	c.Schedule.SessionHeartbeatEnabled = true
+	c.Schedule.SessionHeartbeatMinutes = 30
 	c.Schedule.KeepaliveRenewBefore = "168h"
+	c.Schedule.KeepaliveAccountDelay = "0"
 	c.Schedule.TaskSlotJitter = "5m"
 	c.Schedule.TaskKindStagger = "10s"
 	c.Schedule.TaskAccountDelay = "2s"
 	c.Schedule.TaskAccountJitter = "3s"
 	c.Upstream.TimeoutSeconds = 120
+	c.Upstream.DevicePlatform = upstream.DevicePlatformMacOS
+	c.Upstream.DeviceTokenMaxAge = "0"
 	// TLSFingerprint 缺省 true（伪装官方客户端的 TLS 指纹）；键缺席保留 true，显式 false 才关。
 	c.Upstream.TLSFingerprint = true
 	// HeaderTimeoutSeconds/IdleTimeoutSeconds 默认 0（未设置态），回落见 normalize()。
@@ -408,6 +456,7 @@ func Default() *Config {
 	// ChatBase/BillingBase 缺省空（回落内置默认）。
 	c.Global.Enabled = true
 	c.Features.SanitizeBlacklistFingerprints = true
+	c.Models.VisibleMode = livecfg.ModelsVisibleAll
 	c.Prompt.Mode = "passthrough" // 缺省 passthrough：透传客户端原始 system（对齐上游；custom 由用户显式选择）
 	c.Pool.MaxInFlight = 3
 	// MaxInFlightGlobal 缺省 2：global 域 WAF 风控更紧，压低单号并发（WAF 403 修复
@@ -537,6 +586,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DNS"); v != "" {
 		c.DNSServers = strings.Split(v, ",")
 	}
+	if v := os.Getenv("WB2A_DEBUG"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			c.Debug = b
+		}
+	}
 	if v := os.Getenv("WB2A_SOFT_RATE"); v != "" {
 		c.Cooldown.SoftRate = v
 	}
@@ -576,6 +630,12 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_FILE"); v != "" {
 		c.Upstream.DeviceTokenFile = v
 	}
+	if v := os.Getenv("WB2A_DEVICE_PLATFORM"); v != "" {
+		c.Upstream.DevicePlatform = v
+	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_AGE"); v != "" {
+		c.Upstream.DeviceTokenMaxAge = v
+	}
 	if v := os.Getenv("WB2A_PASSTHROUGH_IP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Upstream.PassthroughIP = b
@@ -589,6 +649,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_TLS_FINGERPRINT"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
 			c.Upstream.TLSFingerprint = b
+		}
+	}
+	if v := os.Getenv("WB2A_SESSION_MAX_PER_ACCOUNT"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			c.SessionSticky.MaxPerAccount = n
 		}
 	}
 	if v := os.Getenv("WB2A_SANITIZE_FINGERPRINTS"); v != "" {
@@ -683,6 +748,10 @@ func (c *Config) normalize() error {
 	}
 	if c.SessionGCInterval, err = time.ParseDuration(c.SessionSticky.GCInterval); err != nil {
 		return fmt.Errorf("session_sticky.gc_interval: %w", err)
+	}
+	// 单账号活跃粘性会话数上限：0 是合法默认（不限），负值钳 0。
+	if c.SessionSticky.MaxPerAccount < 0 {
+		c.SessionSticky.MaxPerAccount = 0
 	}
 	// 快过期窗口：空 = 禁用（ExpiringSoonDur 0）；非空必须可解析（拼写错误 fail fast）。
 	if c.Pool.ExpiringSoon != "" {
@@ -800,6 +869,13 @@ func (c *Config) normalize() error {
 		}
 		c.LivenessInterval = time.Duration(c.Schedule.LivenessMinutes) * time.Minute
 	}
+	// 桌面端会话心跳同理：启用时 minutes<=0 回落默认 30；关闭时 interval 保持 0。
+	if c.Schedule.SessionHeartbeatEnabled {
+		if c.Schedule.SessionHeartbeatMinutes <= 0 {
+			c.Schedule.SessionHeartbeatMinutes = 30
+		}
+		c.SessionHeartbeatInterval = time.Duration(c.Schedule.SessionHeartbeatMinutes) * time.Minute
+	}
 	// 定时保活提前续期窗口与后台任务节流：空值回落默认，"0" 合法表示关闭，负值与非法语法 fail fast。
 	for _, item := range []struct {
 		raw   *string
@@ -808,10 +884,12 @@ func (c *Config) normalize() error {
 		field string
 	}{
 		{&c.Schedule.KeepaliveRenewBefore, &c.KeepaliveRenewBeforeDur, "168h", "schedule.keepalive_renew_before"},
+		{&c.Schedule.KeepaliveAccountDelay, &c.KeepaliveAccountDelayDur, "0", "schedule.keepalive_account_delay"},
 		{&c.Schedule.TaskSlotJitter, &c.TaskSlotJitterDur, "5m", "schedule.task_slot_jitter"},
 		{&c.Schedule.TaskKindStagger, &c.TaskKindStaggerDur, "10s", "schedule.task_kind_stagger"},
 		{&c.Schedule.TaskAccountDelay, &c.TaskAccountDelayDur, "2s", "schedule.task_account_delay"},
 		{&c.Schedule.TaskAccountJitter, &c.TaskAccountJitterDur, "3s", "schedule.task_account_jitter"},
+		{&c.Upstream.DeviceTokenMaxAge, &c.DeviceTokenMaxAgeDur, "0", "upstream.device_token_max_age"},
 	} {
 		if strings.TrimSpace(*item.raw) == "" {
 			*item.raw = item.def
@@ -837,8 +915,18 @@ func (c *Config) normalize() error {
 	if err := c.normalizeModelsBlocked(); err != nil {
 		return err
 	}
+	if err := c.normalizeModelsVisible(); err != nil {
+		return err
+	}
 	if err := c.normalizeDNSServers(); err != nil {
 		return err
+	}
+	if plat, ok := upstream.NormalizeDevicePlatform(c.Upstream.DevicePlatform); !ok {
+		return fmt.Errorf("upstream.device_platform 只能是 macos、windows，不认 %q", c.Upstream.DevicePlatform)
+	} else if plat == "" {
+		c.Upstream.DevicePlatform = upstream.DevicePlatformMacOS
+	} else {
+		c.Upstream.DevicePlatform = plat
 	}
 	switch c.Panel.UpdateChannel {
 	case "":
@@ -1021,6 +1109,52 @@ func (c *Config) normalizeModelsBlocked() error {
 		return fmt.Errorf("models.blocked: 最多填 %d 条", modelsBlockedMax)
 	}
 	c.Models.Blocked = out
+	return nil
+}
+
+const (
+	modelsVisibleItemMax = 128
+	modelsVisibleMax     = 500
+)
+
+func (c *Config) normalizeModelsVisible() error {
+	switch m := strings.ToLower(strings.TrimSpace(c.Models.VisibleMode)); m {
+	case "", livecfg.ModelsVisibleAll:
+		c.Models.VisibleMode = livecfg.ModelsVisibleAll
+	case livecfg.ModelsVisibleWhitelist:
+		c.Models.VisibleMode = livecfg.ModelsVisibleWhitelist
+	default:
+		return fmt.Errorf("models.visible_mode 只能是 all、whitelist，不认 %q", c.Models.VisibleMode)
+	}
+	if len(c.Models.Visible) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.Models.Visible))
+	for i, raw := range c.Models.Visible {
+		m := strings.TrimSpace(raw)
+		if m == "" {
+			continue
+		}
+		if strings.IndexFunc(m, unicode.IsSpace) >= 0 {
+			return fmt.Errorf("models.visible[%d]: %q 不能有空白字符", i, m)
+		}
+		if len(m) > modelsVisibleItemMax {
+			return fmt.Errorf("models.visible[%d]: %q 最长 %d 个字符", i, m, modelsVisibleItemMax)
+		}
+		if target, native, explicit := targets.ParseFold(m); explicit {
+			if strings.TrimSpace(native) == "" {
+				return fmt.Errorf("models.visible[%d]: %q 渠道前缀后缺少模型名", i, m)
+			}
+			m = targets.Public(target, native)
+		}
+		if !slices.ContainsFunc(out, func(x string) bool { return strings.EqualFold(x, m) }) {
+			out = append(out, m)
+		}
+	}
+	if len(out) > modelsVisibleMax {
+		return fmt.Errorf("models.visible: 最多填 %d 条", modelsVisibleMax)
+	}
+	c.Models.Visible = out
 	return nil
 }
 

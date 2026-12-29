@@ -31,17 +31,16 @@ const reportPath = "/v2/report"
 // billingJSON 发 billing 域（billingBase）请求并解信封；body 为 nil 时不带请求体。上报用它，请求头是
 // BillingHeaders；信封与错误语义同 doJSON。
 func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.RawMessage, error) {
-	return c.billingDo(a, method, path, body, c.BillingHeaders, nil)
+	return c.billingDo(a, method, path, body, wbWireFramework, c.BillingHeaders, nil)
 }
 
 // authServiceJSON 同 billingJSON，请求头换成后台服务 AuthService 的那组（authServiceHeaders）：积分查询、
-// 企业用量、签到状态与签到。extra 在它之后逐个调用，补个别接口才带的头（积分的 Accept-Language、签到的
-// X-Device-Token）。
+// 企业用量、签到状态与签到。extra 在它之后逐个调用，补个别接口才带的头（如积分的 Accept-Language）。
 func (c *Client) authServiceJSON(a *auth.Auth, method, path string, body any, extra ...func(*http.Request)) (json.RawMessage, error) {
-	return c.billingDo(a, method, path, body, c.authServiceHeaders, extra)
+	return c.billingDo(a, method, path, body, wbWireAxiosDirect, c.authServiceHeaders, extra)
 }
 
-func (c *Client) billingDo(a *auth.Auth, method, path string, body any, headers func(*http.Request, *auth.Auth), extra []func(*http.Request)) (json.RawMessage, error) {
+func (c *Client) billingDo(a *auth.Auth, method, path string, body any, wireKind workbuddyWireKind, headers func(*http.Request, *auth.Auth), extra []func(*http.Request)) (json.RawMessage, error) {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -55,7 +54,7 @@ func (c *Client) billingDo(a *auth.Auth, method, path string, body any, headers 
 		if payload != nil {
 			rdr = bytes.NewReader(payload)
 		}
-		req, err := newAccountRequest(context.Background(), a, method, c.billingBase(a)+path, rdr)
+		req, err := newAccountRequest(withWorkBuddyWire(context.Background(), c.desktopWireKind(wireKind)), a, method, c.billingBase(a)+path, rdr)
 		if err != nil {
 			return nil, "", err
 		}
@@ -87,11 +86,6 @@ func (c *Client) billingDo(a *auth.Auth, method, path string, body any, headers 
 // withBillingLanguage 积分包查询才带的 Accept-Language（见 billingAcceptLanguage）。
 func withBillingLanguage(a *auth.Auth) func(*http.Request) {
 	return func(req *http.Request) { req.Header.Set("Accept-Language", billingAcceptLanguage(a)) }
-}
-
-// withDeviceToken 签到才带的 X-Device-Token（官方 AuthService 的 buildHeadersWithTuringToken）。
-func (c *Client) withDeviceToken(a *auth.Auth) func(*http.Request) {
-	return func(req *http.Request) { c.injectDeviceToken(req, a) }
 }
 
 // billingRetryDelay 签到/余额等维护类计费调用瞬时错误重试的间隔基数。

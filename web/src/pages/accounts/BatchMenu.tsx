@@ -6,22 +6,23 @@
 // 加或删不接的模型（先填模型名）、解冻、禁用、移除；禁用和移除先确认。逐号执行，结果汇总成一条提示，有号失败时
 // 列出是哪个号、为什么。还没建分组时不给加进、退出分组。
 import { useState } from 'react'
-import { Button, Description, Dropdown, Label, ListBox, Modal, NumberField, Select, Tag, TagGroup, toast } from '@heroui/react'
+import { Button, Checkbox, Description, Dropdown, Label, ListBox, Modal, NumberField, Select, Tag, TagGroup, toast } from '@heroui/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { BATCH_ACTIONS, MAX_PRIORITY, MIN_PRIORITY, batchParam, batchSummary, type BatchAction, type BatchResp } from '../../lib/accounts'
 import { post } from '../../lib/api'
 import { toastError, useLast, useStartedToast } from '../../lib/hooks'
 import { qk, useGroups, useProxies } from '../../lib/queries'
 import { TargetSelect } from '../../components/TargetSelect'
-import type { Group } from '../../lib/types'
+import type { Account, Group } from '../../lib/types'
 import { ModelPatternInput } from '../../components/ModelPatternInput'
 import { useConfirm } from '../../components/useConfirm'
+import { BatchLivenessModal } from './LivenessModal'
 
 /** 要先填参数的批量操作填好的参数，原样放进请求体 */
-interface BatchParams { models?: string[]; group?: string; priority?: number }
+interface BatchParams { model?: string; models?: string[]; group?: string; priority?: number; credit_floor?: number | null; max_sticky_sessions?: number | null }
 
 /** selected 已选并且在当前筛选结果里的 uid；onRemoved 移除完成后调用（清掉选择） */
-export function BatchMenu({ selected, nameOf, onRemoved, provider = false }: { selected: string[]; nameOf: (uid: string) => string; onRemoved: () => void; provider?: boolean }) {
+export function BatchMenu({ selected, selectedAccounts, nameOf, onRemoved, provider = false }: { selected: string[]; selectedAccounts?: readonly Account[]; nameOf: (uid: string) => string; onRemoved: () => void; provider?: boolean }) {
   const qc = useQueryClient()
   const started = useStartedToast()
   const groups = useGroups().data ?? []
@@ -30,8 +31,11 @@ export function BatchMenu({ selected, nameOf, onRemoved, provider = false }: { s
   const [proxyID, setProxyID] = useState('default')
   const [busy, setBusy] = useState(false)
   const [paramAction, setParamAction] = useState<BatchAction | null>(null)
+  const [livenessOpen, setLivenessOpen] = useState(false)
   const [confirmEl, ask] = useConfirm()
-  const baseActions: { id: BatchAction; label: string }[] = provider ? [{ id: 'checkin', label: '签到' }, ...BATCH_ACTIONS] : BATCH_ACTIONS
+  const baseActions: { id: BatchAction; label: string }[] = provider
+    ? [{ id: 'checkin', label: '签到' }, ...BATCH_ACTIONS.filter((a) => a.id !== 'credit_floor' && a.id !== 'sticky_limit')]
+    : BATCH_ACTIONS
   const actions = groups.length ? baseActions : baseActions.filter((a) => batchParam(a.id) !== 'group')
 
   const actionLabel = (id: BatchAction) => {
@@ -45,8 +49,11 @@ export function BatchMenu({ selected, nameOf, onRemoved, provider = false }: { s
     setBusy(true)
     try {
       if (action === 'liveness' && !provider) {
-        const r = await post<{ total: number }>('accounts/batch', { action, uids: selected })
-        started(`已开始测活 ${r.total} 个号，结果会显示在各号卡片上`)
+        const payload: { action: BatchAction; uids: string[]; model?: string } = { action, uids: selected }
+        if (params?.model) payload.model = params.model
+        const r = await post<{ total: number; model?: string }>('accounts/batch', payload)
+        const via = r.model || params?.model
+        started(via ? `已开始测活 ${r.total} 个号（模型 ${via}），结果会显示在各号卡片上` : `已开始测活 ${r.total} 个号，结果会显示在各号卡片上`)
         return
       }
       const r = await post<BatchResp>(provider ? 'providers/batch' : 'accounts/batch', { action, ...(provider ? { ids: selected } : { uids: selected }), ...params })
@@ -79,6 +86,7 @@ export function BatchMenu({ selected, nameOf, onRemoved, provider = false }: { s
 
   const onAction = (action: BatchAction) => {
     const n = selected.length
+    if (action === 'liveness' && !provider) return setLivenessOpen(true)
     if (batchParam(action)) return setParamAction(action)
     if (action === 'remove') {
       return ask({
@@ -132,6 +140,19 @@ export function BatchMenu({ selected, nameOf, onRemoved, provider = false }: { s
           void exec(action, params)
         }}
       />
+      {!provider && (
+        <BatchLivenessModal
+          open={livenessOpen}
+          mode="batch"
+          accounts={selectedAccounts ?? []}
+          busy={busy}
+          onClose={() => setLivenessOpen(false)}
+          onSubmit={(model) => {
+            setLivenessOpen(false)
+            void exec('liveness', model ? { model } : undefined)
+          }}
+        />
+      )}
     </>
   )
 }
@@ -140,6 +161,8 @@ const PARAM_TITLE: Partial<Record<BatchAction, (n: number) => string>> = {
   join_group: (n) => `把 ${n} 个号加进分组`,
   leave_group: (n) => `让 ${n} 个号退出分组`,
   priority: (n) => `设 ${n} 个号的优先级`,
+  credit_floor: (n) => `设 ${n} 个号的保底积分`,
+  sticky_limit: (n) => `设 ${n} 个号的活跃粘性会话上限`,
   block_models: (n) => `给 ${n} 个号加不接的模型`,
   unblock_models: (n) => `从 ${n} 个号删不接的模型`,
 }
@@ -171,6 +194,24 @@ function ParamModal({ action, n, groups, onClose, onSubmit, provider }: {
             <GroupForm leaving={action === 'leave_group'} groups={groups} onClose={onClose} onSubmit={(group) => onSubmit(action, { group })} />
           )}
           {action != null && kind === 'priority' && <PriorityForm onClose={onClose} onSubmit={(priority) => onSubmit(action, { priority })} />}
+          {action != null && kind === 'credit_floor' && (
+            <OptionalLimitForm
+              label="单号保底积分"
+              description="余额低于此值时该号不再接实测收费模型；填 0 表示显式关闭该号保底（即使全局开启）。"
+              defaultValue={100}
+              onClose={onClose}
+              onSubmit={(credit_floor) => onSubmit(action, { credit_floor })}
+            />
+          )}
+          {action != null && kind === 'sticky_limit' && (
+            <OptionalLimitForm
+              label="单号活跃粘性会话上限"
+              description="同一账号同时允许绑定的未过期粘性会话数上限（老会话 TTL 过期前不再接新会话）；填 0 表示显式不限制。"
+              defaultValue={1}
+              onClose={onClose}
+              onSubmit={(max_sticky_sessions) => onSubmit(action, { max_sticky_sessions })}
+            />
+          )}
         </Modal.Dialog>
       </Modal.Container>
     </Modal.Backdrop>
@@ -225,6 +266,49 @@ function GroupForm({ leaving, groups, onClose, onSubmit }: { leaving: boolean; g
       <Modal.Footer>
         <Button variant="tertiary" onPress={onClose}>取消</Button>
         <Button isDisabled={group == null} onPress={() => group != null && onSubmit(group)}>{leaving ? '退出' : '加进去'}</Button>
+      </Modal.Footer>
+    </>
+  )
+}
+
+function OptionalLimitForm({ label, description, defaultValue, onClose, onSubmit }: {
+  label: string
+  description: string
+  defaultValue: number
+  onClose: () => void
+  onSubmit: (v: number | null) => void
+}) {
+  const [followGlobal, setFollowGlobal] = useState(false)
+  const [n, setN] = useState(defaultValue)
+  return (
+    <>
+      <Modal.Body className="flex flex-col gap-3">
+        <Checkbox isSelected={followGlobal} onChange={setFollowGlobal}>
+          <Checkbox.Content>
+            <Checkbox.Control><Checkbox.Indicator /></Checkbox.Control>
+            恢复跟随全局配置（清除单号覆盖）
+          </Checkbox.Content>
+        </Checkbox>
+        {!followGlobal && (
+          <NumberField
+            value={n}
+            onChange={(v) => setN(Number.isNaN(v) ? 0 : Math.max(0, Math.round(v)))}
+            minValue={0}
+            formatOptions={{ maximumFractionDigits: 0 }}
+          >
+            <Label>{label}</Label>
+            <NumberField.Group>
+              <NumberField.DecrementButton />
+              <NumberField.Input />
+              <NumberField.IncrementButton />
+            </NumberField.Group>
+            <Description>{description}</Description>
+          </NumberField>
+        )}
+      </Modal.Body>
+      <Modal.Footer>
+        <Button variant="tertiary" onPress={onClose}>取消</Button>
+        <Button onPress={() => onSubmit(followGlobal ? null : n)}>{followGlobal ? '清除覆盖' : '设好'}</Button>
       </Modal.Footer>
     </>
   )

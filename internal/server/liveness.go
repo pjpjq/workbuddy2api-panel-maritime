@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
@@ -41,6 +42,20 @@ const (
 	livenessRepicks = 2
 )
 
+// livenessPrompts 测活使用的简短日常探活句，避免批量或多次测活连续发出逐字节相同的报文。
+var livenessPrompts = []string{
+	"hi",
+	"hello",
+	"你好",
+	"在吗",
+	"请回复ok",
+	"1+1=?",
+}
+
+func pickLivenessPrompt() string {
+	return livenessPrompts[rand.IntN(len(livenessPrompts))]
+}
+
 // livenessKey 测活请求的 context 键，值是钉死的号的 UID。
 type livenessKey struct{}
 
@@ -63,6 +78,7 @@ func (h *Handler) TestAccount(ctx context.Context, uid, model string, scheduled 
 		// 被代理池拦着：请求出不去，测了也只是白记一次不通。
 		return pool.LivenessResult{}, "", fmt.Errorf("account %s: %s，先处理好代理再测", uid, before.ProxyBlocked)
 	}
+	model = strings.TrimSpace(model)
 	if model != "" {
 		res, reply := h.testModel(ctx, a, before, model, scheduled)
 		return res, reply, nil
@@ -82,15 +98,19 @@ func (h *Handler) TestAccount(ctx context.Context, uid, model string, scheduled 
 // testModel 用这个模型给号发一次测活请求，记下结果。before 是测之前号的状态。
 func (h *Handler) testModel(ctx context.Context, a *auth.Auth, before pool.Status, model string, scheduled bool) (pool.LivenessResult, string) {
 	uid := a.UID
-	name := model
+	var name string
 	if before.Realm == "global" {
+		model = strings.TrimPrefix(model, "global:")
 		name = "global:" + model
+	} else {
+		model = strings.TrimPrefix(model, "cn:")
+		name = model
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model":      name,
 		"stream":     true,
 		"max_tokens": livenessMaxTokens,
-		"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+		"messages":   []map[string]string{{"role": "user", "content": pickLivenessPrompt()}},
 	})
 	tr := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: livenessPath, apiKey: livenessLabel}
 	ctx = context.WithValue(context.WithValue(ctx, requestTraceKey{}, tr), livenessKey{}, uid)

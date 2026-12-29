@@ -153,6 +153,21 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			lv.Credit = usage.NormalizeCredit(lv.Credit)
 			liveness = &lv
 		}
+		var sessionRevoked *SessionRevokedInfo
+		if s.SessionRevoked != nil {
+			sr := *s.SessionRevoked
+			sessionRevoked = &sr
+		}
+		var creditFloor *int64
+		if s.CreditFloor != nil && *s.CreditFloor >= 0 {
+			v := *s.CreditFloor
+			creditFloor = &v
+		}
+		var maxSticky *int
+		if s.MaxStickySessions != nil && *s.MaxStickySessions >= 0 {
+			v := *s.MaxStickySessions
+			maxSticky = &v
+		}
 		e := &entry{
 			a:                        &auth.Auth{UID: uid}, // placeholder，Add 时会换成完整凭证
 			credits:                  s.Credits,
@@ -164,9 +179,14 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 			paused:                   s.Paused,
 			note:                     s.Note,
 			liveness:                 liveness,
+			lastSessionReportAt:      s.LastSessionReportAt,
+			lastSessionHeartbeatAt:   s.LastSessionHeartbeatAt,
+			sessionRevoked:           sessionRevoked,
 			blockedModels:            s.BlockedModels,
 			groups:                   s.Groups,
 			priority:                 s.Priority,
+			creditFloor:              creditFloor,
+			maxStickySessions:        maxSticky,
 			reason:                   s.Reason,
 			until:                    s.Until,
 			coolKind:                 s.CoolKind,
@@ -238,6 +258,7 @@ func (p *Pool) applyAccountsLocked(accounts map[string]stateAccount) {
 		}
 		p.byUID[uid] = e
 	}
+	p.recountStickyLimitOverridesLocked()
 }
 
 // applySnapshotLocked 用 Redis 快照覆盖内存状态（已在择新判定后采用）。调用方必须已持有 p.mu。
@@ -309,6 +330,11 @@ func (p *Pool) stateOverviewLocked() stateFile {
 	now := time.Now()
 	sf := stateFile{Accounts: map[string]stateAccount{}, Groups: p.groups}
 	for uid, e := range p.byUID {
+		var revokedCopy *SessionRevokedInfo
+		if e.sessionRevoked != nil {
+			sr := *e.sessionRevoked
+			revokedCopy = &sr
+		}
 		s := stateAccount{
 			Credits:                  e.credits,
 			CreditsTotal:             e.creditsTotal,
@@ -316,9 +342,14 @@ func (p *Pool) stateOverviewLocked() stateFile {
 			Paused:                   e.paused,
 			Note:                     e.note,
 			Liveness:                 e.liveness,
+			LastSessionReportAt:      e.lastSessionReportAt,
+			LastSessionHeartbeatAt:   e.lastSessionHeartbeatAt,
+			SessionRevoked:           revokedCopy,
 			BlockedModels:            e.blockedModels,
 			Groups:                   e.groups,
 			Priority:                 e.priority,
+			CreditFloor:              cloneInt64Ptr(e.creditFloor),
+			MaxStickySessions:        cloneIntPtr(e.maxStickySessions),
 			Reason:                   e.reason,
 			Until:                    e.until,
 			CoolKind:                 e.coolKind,

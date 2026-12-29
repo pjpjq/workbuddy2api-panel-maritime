@@ -29,6 +29,11 @@ func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r)
 // 只会失败记日志，不联网），凭证落到临时目录。
 func newIOPanel(t *testing.T, auths ...*auth.Auth) (*Panel, string) {
 	t.Helper()
+	oldDelay, oldJitter := importAccountDelay, importAccountJitter
+	importAccountDelay, importAccountJitter = 0, 0
+	t.Cleanup(func() {
+		importAccountDelay, importAccountJitter = oldDelay, oldJitter
+	})
 	p := pool.New("")
 	for _, a := range auths {
 		p.Add(a)
@@ -226,7 +231,7 @@ func TestImportRejectsBadInput(t *testing.T) {
 	for _, e := range errs {
 		joined += e.(string) + "\n"
 	}
-	for _, want := range []string{"missing required fields (uid=gw-1)", "invalid uid (uid=../evil)", "invalid uid (id=c3)"} {
+	for _, want := range []string{"数组 1[1]：缺少必填字段", "数组 1[2]：UID 格式错误", "数组 1[3]：UID 格式错误"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("跳过原因缺 %q: %s", want, joined)
 		}

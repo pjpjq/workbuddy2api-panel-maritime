@@ -23,11 +23,13 @@ import (
 	"time"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/debuglog"
 	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/logarchive"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
 	"github.com/yreidev/workbuddy2api-panel/internal/reqlog"
 	"github.com/yreidev/workbuddy2api-panel/internal/scheduler"
+	"github.com/yreidev/workbuddy2api-panel/internal/session"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 	"github.com/yreidev/workbuddy2api-panel/internal/usage"
 )
@@ -268,6 +270,23 @@ func TestSaveConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("调试模式保存即生效", func(t *testing.T) {
+		path, live, p, up, sch := newRig(t, base)
+		t.Cleanup(func() { debuglog.Set(false) })
+		if _, err := saveConfig([]byte(`{"debug":true}`), path, live, p, up, sch, logStores{}); err != nil {
+			t.Fatal(err)
+		}
+		if !debuglog.Enabled() {
+			t.Fatal("debug=true 保存后调试模式应立刻打开")
+		}
+		if _, err := saveConfig([]byte(`{"debug":false}`), path, live, p, up, sch, logStores{}); err != nil {
+			t.Fatal(err)
+		}
+		if debuglog.Enabled() {
+			t.Fatal("debug=false 保存后调试模式应立刻关闭")
+		}
+	})
+
 	t.Run("日志留存保存即生效", func(t *testing.T) {
 		path, live, p, up, sch := newRig(t, base)
 		dir := t.TempDir()
@@ -423,16 +442,18 @@ func TestSaveConfig(t *testing.T) {
   "features": {"sanitize_blacklist_fingerprints": true},
   "logging": {"request_client_info": true},
   "pool": {"cross_realm": true, "credit_floor": 9, "expiring_soon": "30m"},
-  "schedule": {"keepalive_renew_before": "72h", "task_slot_jitter": "8m", "task_kind_stagger": "15s", "task_account_delay": "4s", "task_account_jitter": "6s"},
-  "panel": {"update_check": true, "update_channel": "prerelease"},
-  "upstream": {"timeout_seconds": 45, "model_optimization": true},
+  "session_sticky": {"max_per_account": 3},
+  "schedule": {"checkin_spread": true, "keepalive_renew_before": "72h", "keepalive_account_delay": "3m", "task_slot_jitter": "8m", "task_kind_stagger": "15s", "task_account_delay": "4s", "task_account_jitter": "6s"},
+  "panel": {"update_check": true, "update_channel": "prerelease", "announcements": true},
+  "upstream": {"timeout_seconds": 45, "model_optimization": true, "device_platform": "windows", "device_token_max_age": "5m"},
   "model_routes": [
     {"match": " claude-*haiku* ", "target": "cn:glm-5.2 "},
     {"match": " trae:* ", "targets": [" traecode:cn:* ", " cn:* "]}
   ],
-  "models": {"hidden": ["glm-4.7", "global:gpt-5"]}
+  "models": {"hidden": ["glm-4.7", "global:gpt-5"], "visible_mode": "whitelist", "visible": ["my-alias", "cn:glm-*"]}
 }`
-		got, err := saveConfig([]byte(incoming), path, live, p, up, sch, logStores{})
+		sess := session.New(session.Config{})
+		got, err := saveConfig([]byte(incoming), path, live, p, up, sch, logStores{}, sess)
 		if err != nil {
 			t.Fatalf("saveConfig: %v", err)
 		}
@@ -462,7 +483,7 @@ func TestSaveConfig(t *testing.T) {
 		snap := live.Load()
 		if snap.APIKey != "new-key" || snap.SoftCooldown != 90*time.Second ||
 			!snap.SanitizeFingerprints || !snap.RecordClientInfo || snap.CrossRealm != livecfg.CrossRealmMerge ||
-			!snap.UpdateCheck || snap.UpdateChannel != livecfg.UpdateChannelPrerelease {
+			!snap.UpdateCheck || snap.UpdateChannel != livecfg.UpdateChannelPrerelease || !snap.Announcements {
 			t.Fatalf("live 快照热生效不对: %+v", snap)
 		}
 		if want := []livecfg.ModelRoute{
@@ -474,6 +495,12 @@ func TestSaveConfig(t *testing.T) {
 		if want := livecfg.NormalizeHiddenModels([]string{"glm-4.7", "global:gpt-5"}); !reflect.DeepEqual(snap.HiddenModels, want) {
 			t.Fatalf("隐藏模型未热更新: %+v", snap.HiddenModels)
 		}
+		if snap.VisibleMode != livecfg.ModelsVisibleWhitelist {
+			t.Fatalf("可见模式未热更新: %q", snap.VisibleMode)
+		}
+		if want := livecfg.NormalizeVisibleModels([]string{"my-alias", "cn:glm-*"}); !reflect.DeepEqual(snap.VisibleModels, want) {
+			t.Fatalf("可见白名单未热更新: %+v", snap.VisibleModels)
+		}
 		if !up.SanitizeFingerprints.Load() {
 			t.Fatal("up.SanitizeFingerprints 未热更新")
 		}
@@ -483,26 +510,42 @@ func TestSaveConfig(t *testing.T) {
 		if p.CreditFloor() != 9 {
 			t.Fatalf("号池 credit_floor 未热更新: %d", p.CreditFloor())
 		}
+		if sess.MaxPerAccount() != 3 {
+			t.Fatalf("粘性路由 max_per_account 未热更新: %d", sess.MaxPerAccount())
+		}
 		if sch.ExpiringSoonWindow() != 30*time.Minute {
 			t.Fatalf("调度器快过期窗口未热更新: %v", sch.ExpiringSoonWindow())
 		}
 		if sch.KeepaliveRenewBefore() != 72*time.Hour {
 			t.Fatalf("保活提前续期窗口未热更新: %v", sch.KeepaliveRenewBefore())
 		}
+		if !sch.CheckinSpreadEnabled() {
+			t.Fatal("分散签到未热生效")
+		}
 		wantPacing := scheduler.TaskPacing{
-			Configured:    true,
-			SlotJitter:    8 * time.Minute,
-			KindStagger:   15 * time.Second,
-			AccountDelay:  4 * time.Second,
-			AccountJitter: 6 * time.Second,
+			Configured:            true,
+			SlotJitter:            8 * time.Minute,
+			KindStagger:           15 * time.Second,
+			AccountDelay:          4 * time.Second,
+			AccountJitter:         6 * time.Second,
+			KeepaliveAccountDelay: 3 * time.Minute,
 		}
 		if gotPacing := sch.TaskPacing(); gotPacing != wantPacing {
 			t.Fatalf("后台任务节流未热更新: got=%+v want=%+v", gotPacing, wantPacing)
+		}
+		if up.DevicePlatform != upstream.DevicePlatformWindows {
+			t.Fatalf("出站设备画像平台未热更新: %q", up.DevicePlatform)
+		}
+		if up.DeviceTokenMaxAge != 5*time.Minute {
+			t.Fatalf("外部设备令牌超期硬作废未热更新: %v", up.DeviceTokenMaxAge)
 		}
 
 		finalCfg, err := ParseConfig(raw)
 		if err != nil {
 			t.Fatalf("最终文件应通过校验: %v", err)
+		}
+		if !finalCfg.Schedule.CheckinSpread {
+			t.Fatal("分散签到未写回")
 		}
 		if want := restartRequiredFields(finalCfg); !reflect.DeepEqual(got, want) {
 			t.Fatalf("返回值应等于 restartRequiredFields: got %v want %v", got, want)
@@ -558,6 +601,7 @@ func TestSaveConfig(t *testing.T) {
 			SoftCooldown:  45 * time.Second,
 			UpdateCheck:   true,
 			UpdateChannel: livecfg.UpdateChannelStable,
+			Announcements: true,
 		})
 		if err := saveUpdateChannel("beta", path, live); err == nil {
 			t.Fatal("非法更新通道应报错")
@@ -566,7 +610,7 @@ func TestSaveConfig(t *testing.T) {
 			t.Fatalf("saveUpdateChannel: %v", err)
 		}
 		snap := live.Load()
-		if snap.APIKey != "env-secret" || snap.SoftCooldown != 45*time.Second || snap.UpdateChannel != livecfg.UpdateChannelPrerelease {
+		if snap.APIKey != "env-secret" || snap.SoftCooldown != 45*time.Second || snap.UpdateChannel != livecfg.UpdateChannelPrerelease || !snap.Announcements {
 			t.Fatalf("saveUpdateChannel 不得改写其他运行期字段: %+v", snap)
 		}
 		raw, err := os.ReadFile(path)
@@ -589,6 +633,44 @@ func TestSaveConfig(t *testing.T) {
 		}
 		if err := saveUpdateChannel(livecfg.UpdateChannelStable, nullPath, live); err != nil {
 			t.Fatalf("null disk file saveUpdateChannel: %v", err)
+		}
+	})
+
+	t.Run("panel.announcements 热关闭、不要求重启且局部保存保留磁盘 false", func(t *testing.T) {
+		path, live, p, up, sch := newRig(t, `{"api_key":"k1","panel":{"announcements":true}}`)
+		live.Store(livecfg.Snapshot{APIKey: "k1", Announcements: true})
+
+		restart, err := saveConfig([]byte(`{"panel":{"announcements":false}}`), path, live, p, up, sch, logStores{})
+		if err != nil {
+			t.Fatalf("disable announcements saveConfig: %v", err)
+		}
+		if live.Load().Announcements {
+			t.Fatal("panel.announcements 应热生效为 false")
+		}
+		for _, field := range restart {
+			if field == "panel.announcements" {
+				t.Fatalf("panel.announcements 不应列入 restartRequired: %v", restart)
+			}
+		}
+
+		// 后续提交省略 panel.announcements，磁盘与运行期快照均应保留 false。
+		if _, err := saveConfig([]byte(`{"api_key":"k2"}`), path, live, p, up, sch, logStores{}); err != nil {
+			t.Fatalf("partial saveConfig: %v", err)
+		}
+		if live.Load().Announcements {
+			t.Fatal("省略 panel.announcements 的局部保存不应把它恢复为 true")
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var disk map[string]any
+		if err := json.Unmarshal(raw, &disk); err != nil {
+			t.Fatal(err)
+		}
+		panelObj, _ := disk["panel"].(map[string]any)
+		if v, ok := panelObj["announcements"].(bool); !ok || v {
+			t.Fatalf("磁盘应保留 panel.announcements=false: %s", raw)
 		}
 	})
 }
@@ -766,5 +848,30 @@ func TestRefreshEnterpriseCatalogsLoop(t *testing.T) {
 	}
 	if _, ok := up.AccountCatalogFetched("ent1"); !ok {
 		t.Fatal("首轮应拉到企业号目录")
+	}
+}
+
+func TestEnvUpstreamGzip(t *testing.T) {
+	cases := []struct {
+		val  string
+		want bool
+	}{
+		{"", true},
+		{"0", false},
+		{"false", false},
+		{"off", false},
+		{"no", false},
+		{" OFF ", false},
+		{"1", true},
+		{"true", true},
+		{"on", true},
+		{"yes", true},
+		{" ON ", true},
+	}
+	for _, tc := range cases {
+		t.Setenv("WB2A_UPSTREAM_GZIP", tc.val)
+		if got := envUpstreamGzip(); got != tc.want {
+			t.Errorf("WB2A_UPSTREAM_GZIP=%q: got %v want %v", tc.val, got, tc.want)
+		}
 	}
 }

@@ -78,12 +78,22 @@ export interface Account {
   breaker_until?: string
   /** 上次测活（internal/pool/liveness.go 的 LivenessResult）；从没测过时没有 */
   last_liveness?: LivenessResult
+  /** 桌面端会话生命周期观测（sessions/report 与 sessions/heartbeat）；未执行过时没有 */
+  session_presence?: SessionPresence
+  /** 服务端 GET /v2/plugin/auth/sessions/status 探测确认的吊销详情；未确认吊销时没有 */
+  session_revoked?: SessionRevokedInfo
   /** 这个号不接的模型（上游回 11158 自动加的、手动加的），选号时跳过；没有时没有这个字段 */
   blocked_models?: BlockedModel[]
   /** 号所在的账号分组（Group 的 id）；没分组时没有这个字段 */
   groups?: string[]
   /** 优先级，-99～99，越小越先用（默认 0）；负数可直接提权到所有默认号之前；选号只在最小的那一层里挑，那层都接不了才轮到下一层 */
   priority?: number
+  /** 单账号保底积分覆盖：未设置/null = 跟随全局 pool.credit_floor；0 = 显式关闭本号保底；>0 = 本号独立保底 */
+  credit_floor?: number | null
+  /** 单账号活跃粘性会话数上限覆盖：未设置/null = 跟随全局 session_sticky.max_per_account；0 = 显式不限；>0 = 本号上限 */
+  max_sticky_sessions?: number | null
+  /** 当前绑定在本账号上的未过期活跃粘性会话数（总览注入，不持久化） */
+  sticky_sessions?: number
   /**
    * 代理池拦着这个号的原因（号的代理不通或到期、在等代理、开着「只许走号的代理」却没绑），拦着的号不接请求、
    * 不跑定时任务；没拦时没有。分类见 accounts.ts 的 blockedLabel
@@ -249,12 +259,47 @@ export interface LivenessResp {
   reply: string
 }
 
+/** 桌面端会话上报与心跳观测（脱敏，不含令牌原文） */
+export interface SessionPresence {
+  last_report_at?: string
+  last_heartbeat_at?: string
+  next_heartbeat_at?: string
+  last_error?: string
+  last_error_at?: string
+}
+
+/** 服务端 GET /v2/plugin/auth/sessions/status 探测确认的吊销详情 */
+export interface SessionRevokedInfo {
+  reason?: string
+  title?: string
+  content?: string
+  revoked_at?: string
+  checked_at?: string
+}
+
+/** 单号会话状态探测接口（POST /panel/api/accounts/{uid}/session_status）的返回 */
+export interface SessionStatusResp {
+  ok: boolean
+  status: {
+    revoked: boolean
+    reason?: string
+    title?: string
+    content?: string
+    revoked_at?: string
+    http_status?: number
+  }
+  session_revoked?: SessionRevokedInfo
+}
+
 export interface Overview {
   version: string
   uptime_sec: number
   auth_required: boolean
   redis_mode: string
   sticky_sessions: number
+  sticky_enabled?: boolean
+  sticky_max_per_account?: number
+  credit_floor?: number
   total: number
   healthy: number
   cooling: number
@@ -569,9 +614,15 @@ export interface LoginPoll {
   proxy?: ProxyAccount
   /** 号原来就在号池里，沿用了原来的代理绑定 */
   proxy_kept?: boolean
+  /** 原账号重新登录成功后仍处于禁用状态（如手动禁用或上游限制保留） */
+  still_disabled?: boolean
+  /** 仍处于禁用状态时的禁用原因 */
+  disabled_reason?: string
 }
 
 export interface ImportResp {
+  duplicates: number
+  failed_files: number
   total: number
   imported: number
   skipped: number
@@ -789,6 +840,41 @@ export interface SelfUpdateStatus {
   rolled_back?: string
   /** 优雅停机最长等待（秒） */
   grace_sec: number
+}
+
+/** 官方公告级别与行动按钮 */
+export type AnnouncementLevel = 'info' | 'warning' | 'danger'
+export type AnnouncementActionKind = 'url' | 'route' | 'open_update'
+
+export interface AnnouncementAction {
+  label: string
+  kind: AnnouncementActionKind
+  target?: string
+  primary?: boolean
+}
+
+export interface AnnouncementItem {
+  id: string
+  revision: number
+  title: string
+  level: AnnouncementLevel
+  urgent?: boolean
+  pinned?: boolean
+  summary?: string
+  body?: string
+  published_at?: string
+  starts_at?: string
+  expires_at?: string
+  actions?: AnnouncementAction[] | null
+}
+
+/** GET /panel/api/announcements：生效中的官方公告 */
+export interface AnnouncementsResp {
+  enabled: boolean
+  items: AnnouncementItem[] | null
+  source?: string
+  checked_at?: string
+  check_error?: string
 }
 
 /** 客户端密钥的用量上限，没设的项 = 不限 */
@@ -1052,4 +1138,29 @@ export interface ProxyInput {
   pool: string
   expires_at: string | null
   clear_expiry: boolean
+}
+
+/** 外部设备令牌（X-Device-Token）脱敏状态快照，绝不包含完整令牌正文 */
+export interface DeviceTokenStatus {
+  mode?: 'push_per_account' | 'push_global' | 'dir' | 'file' | 'account_file' | 'config' | 'none'
+  source: 'push' | 'file' | 'account' | 'config' | 'none'
+  ready: boolean
+  stale?: boolean
+  expired?: boolean
+  downgraded?: boolean
+  token_prefix?: string
+  token_len?: number
+  platform?: 'macos' | 'windows' | ''
+  effective_platform?: 'macos' | 'windows' | ''
+  issued_at?: string
+  updated_at?: string
+  expires_at?: string
+  active_accounts?: number
+  hint?: string
+}
+
+export interface DeviceTokenRefreshResp {
+  ok: boolean
+  error?: string
+  status?: DeviceTokenStatus
 }

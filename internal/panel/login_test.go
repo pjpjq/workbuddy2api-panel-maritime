@@ -21,7 +21,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/livecfg"
 	"github.com/yreidev/workbuddy2api-panel/internal/pool"
+	"github.com/yreidev/workbuddy2api-panel/internal/proxies"
 	"github.com/yreidev/workbuddy2api-panel/internal/scheduler"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream/upstreamtest"
@@ -361,9 +364,140 @@ func TestLoginPollBadAccount(t *testing.T) {
 	})
 }
 
-// 国内版个人号成功：落盘 cn、进池、签到一次、查余额，会话删除。
+// 原账号重新登录：同号恢复、保留手动禁用（并回传 still_disabled）、错号/企业不符/移除/替换拒绝、沿用原代理。
+func TestAccountRelogin(t *testing.T) {
+	for _, tc := range []struct {
+		name, uid, origEnt, loginEnt, reason string
+		removed, replaced, disabled          bool
+		wantStillDisabled                    bool
+		wantDisabledReason                   string
+		code                                 int
+	}{
+		{"同号恢复", "original", "", "", "12153 session dead", false, false, false, false, "", 200},
+		{"保留手动禁用", "original", "", "", pool.ManualDisableReason, false, false, true, true, pool.ManualDisableReason, 200},
+		{"保留上游限制禁用", "original", "", "", "account restricted by upstream (11140 request illegal)", false, false, true, true, "account restricted by upstream (11140 request illegal)", 200},
+		{"错号拒绝", "other", "", "", "refresh session dead", false, false, true, false, "", 409},
+		{"企业不符拒绝", "original", "ent-a", "ent-b", "refresh session dead", false, false, true, false, "", 409},
+		{"个人与企业混登拒绝", "original", "", "ent-a", "refresh session dead", false, false, true, false, "", 409},
+		{"移除后不重建", "original", "", "", "refresh session dead", true, false, false, false, "", 409},
+		{"中途替换后拒绝覆盖", "original", "", "", "refresh session dead", false, true, false, false, "", 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, up, dir := newLoginPanel(t)
+			a := &auth.Auth{UID: "original", EnterpriseID: tc.origEnt, AccessToken: "old", FilePath: dir + "/custom.json"}
+			if err := a.SaveAtomic(); err != nil {
+				t.Fatal(err)
+			}
+			p.cfg.Pool.Add(a)
+			p.cfg.Pool.SetNote(a.UID, "备注")
+			p.cfg.Pool.Disable(a.UID, tc.reason)
+			loginRouteState(up, loginCNHost, "relogin", "https://auth.example/login")
+			loginRouteToken(up, loginCNHost, `{"accessToken":"new","refreshToken":"new-refresh","expiresIn":3600,"domain":"copilot.tencent.com"}`)
+			loginRouteAccount(up, loginCNHost, fmt.Sprintf(`{"uid":%q,"enterpriseId":%q}`, tc.uid, tc.loginEnt))
+			autoWantCode(t, postJSON(t, p, "/panel/api/accounts/original/relogin", `{"realm":"global"}`), 200)
+			var newer *auth.Auth
+			if tc.removed {
+				p.cfg.Pool.Remove(a.UID)
+			}
+			if tc.replaced {
+				newer = &auth.Auth{UID: "original", EnterpriseID: tc.origEnt, AccessToken: "newer", FilePath: dir + "/custom.json"}
+				p.cfg.Pool.Add(newer)
+				p.cfg.Pool.Revive(a.UID)
+			}
+			pollRec := loginPollState(p, "relogin")
+			autoWantCode(t, pollRec, tc.code)
+			autoWantCode(t, loginPollState(p, "relogin"), 404)
+			if tc.code == 200 {
+				resp := autoDecode(t, pollRec)
+				gotStill, _ := resp["still_disabled"].(bool)
+				gotReason, _ := resp["disabled_reason"].(string)
+				if gotStill != tc.wantStillDisabled || gotReason != tc.wantDisabledReason {
+					t.Fatalf("still_disabled=%v reason=%q want %v/%q: %v", gotStill, gotReason, tc.wantStillDisabled, tc.wantDisabledReason, resp)
+				}
+			}
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 1 || files[0].Name() != "custom.json" {
+				t.Fatal("凭证文件异常")
+			}
+			if tc.removed {
+				if p.cfg.Pool.AuthByUID(a.UID) != nil {
+					t.Fatal("已移除账号被重新加入")
+				}
+				return
+			}
+			st := mustStatus(t, p, a.UID)
+			if st.Note != "备注" || st.Disabled != tc.disabled {
+				t.Fatalf("账号状态异常: %+v", st)
+			}
+			got := p.cfg.Pool.AuthByUID(a.UID)
+			switch {
+			case tc.code == 200:
+				if got.AccessToken != "new" {
+					t.Fatalf("凭证未更新: %q", got.AccessToken)
+				}
+			case tc.replaced:
+				if got != newer {
+					t.Fatal("中途替换的新凭证被旧授权覆盖")
+				}
+			default:
+				if got != a {
+					t.Fatal("拒绝场景下不应替换原凭证")
+				}
+			}
+		})
+	}
+
+	t.Run("带代理池沿用原代理且被代理阻断时拒绝发起", func(t *testing.T) {
+		p, up, dir := newLoginPanel(t)
+		reg, _ := newProxyReg(t)
+		p.cfg.Proxies = reg
+		poolID := proxyPool(t, reg, proxies.PoolInput{Name: "主池", DefaultCN: true})
+		pxIDs := proxyAdd(t, reg, poolID, "http://ok.example:8080", "http://down.example:8080")
+
+		a := &auth.Auth{UID: "u-px", AccessToken: "old", FilePath: dir + "/workbuddy-u-px.json"}
+		a.SetProxyBinding(auth.ProxyBinding{Pool: poolID, ID: pxIDs[0], Manual: true})
+		if err := a.SaveAtomic(); err != nil {
+			t.Fatal(err)
+		}
+		p.cfg.Pool.Add(a)
+		reg.Track(a, false)
+		p.cfg.Pool.Disable(a.UID, "refresh session dead")
+
+		loginRouteState(up, loginCNHost, "st-px", "https://auth.example/px")
+		loginRouteToken(up, loginCNHost, `{"accessToken":"new-px","refreshToken":"rt-px","expiresIn":3600,"domain":"copilot.tencent.com"}`)
+		loginRouteAccount(up, loginCNHost, `{"uid":"u-px","nickname":"代理号"}`)
+		autoWantCode(t, postJSON(t, p, "/panel/api/accounts/u-px/relogin", `{}`), 200)
+		p.loginMu.Lock()
+		sess := p.logins["st-px"]
+		p.loginMu.Unlock()
+		if sess.proxy != pxIDs[0] || sess.hold != "" {
+			t.Fatalf("应沿用原代理 %q 且不占新位，got proxy=%q hold=%q", pxIDs[0], sess.proxy, sess.hold)
+		}
+		autoWantCode(t, loginPollState(p, "st-px"), 200)
+		got := p.cfg.Pool.AuthByUID("u-px")
+		if got == nil || got.AccessToken != "new-px" {
+			t.Fatalf("带代理池重登未更新凭证: %+v", got)
+		}
+		if b := got.ProxyBinding(); b.ID != pxIDs[0] || b.Pool != poolID || !b.Manual {
+			t.Fatalf("重登后应保留原代理绑定，got %+v", b)
+		}
+
+		// 切到不可用代理并触发测通后，发起重登应被代理门控拦截（400）。
+		if _, err := reg.Bind([]string{"u-px"}, proxies.BindTarget{Proxy: pxIDs[1]}); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.TestNow(t.Context(), pxIDs[1]); err != nil {
+			t.Fatal(err)
+		}
+		autoWantCode(t, postJSON(t, p, "/panel/api/accounts/u-px/relogin", `{}`), http.StatusBadRequest)
+	})
+}
+
+// 国内版个人号成功（开启 checkin_on_add）：落盘 cn、进池、签到一次、查余额，会话删除。
+
 func TestLoginPollCNPersonalSuccess(t *testing.T) {
 	p, up, dir := newLoginPanel(t)
+	p.cfg.Live = livecfg.New(livecfg.Snapshot{CheckinOnAdd: true})
 	p.cfg.Scheduler = scheduler.New(scheduler.Config{Pool: p.cfg.Pool, ExpiringSoonWindow: 48 * time.Hour})
 	endStr := time.Now().In(time.FixedZone("CST", 8*3600)).Add(24 * time.Hour).Format("2006-01-02 15:04:05")
 	loginRouteState(up, loginCNHost, "st-cn", "https://auth.example/c")
@@ -442,9 +576,10 @@ func TestLoginPollCNEnterpriseSuccess(t *testing.T) {
 	}
 }
 
-// 国际版成功：落盘 global，走注册激活 + trial + 每日签到（走 global 端点，不碰 CN）。
+// 国际版成功（开启 checkin_on_add）：落盘 global，走注册激活 + trial + 每日签到（走 global 端点，不碰 CN）。
 func TestLoginPollGlobalSuccess(t *testing.T) {
 	p, up, dir := newLoginPanel(t)
+	p.cfg.Live = livecfg.New(livecfg.Snapshot{CheckinOnAdd: true})
 	loginRouteToken(up, loginGlobalHost, `{"accessToken":"at-glb","refreshToken":"rt-glb","expiresIn":3600,"domain":"www.workbuddy.ai"}`)
 	loginRouteAccount(up, loginGlobalHost, `{"uid":"u-glb","nickname":"国际号"}`)
 	up.on(http.MethodGet, loginGlobalHost, globalRegisterStatus, "", autoOK(`{"code":200}`))
@@ -483,6 +618,7 @@ func TestLoginPollGlobalSuccess(t *testing.T) {
 func TestLoginPollAuxFailures(t *testing.T) {
 	t.Run("CN 签到失败仍完成", func(t *testing.T) {
 		p, up, _ := newLoginPanel(t)
+		p.cfg.Live = livecfg.New(livecfg.Snapshot{CheckinOnAdd: true})
 		loginRouteToken(up, loginCNHost, `{"accessToken":"at-cn","refreshToken":"rt-cn","expiresIn":3600,"domain":"copilot.tencent.com"}`)
 		loginRouteAccount(up, loginCNHost, `{"uid":"u-cn","nickname":"新号"}`)
 		up.on(http.MethodPost, autoBillingHost, checkinPathCN, "", autoFail(400, `{"code":10001,"msg":"checkin boom"}`))
@@ -508,6 +644,7 @@ func TestLoginPollAuxFailures(t *testing.T) {
 
 	t.Run("CN 今日已签按幂等成功且不写 checkin_message", func(t *testing.T) {
 		p, up, _ := newLoginPanel(t)
+		p.cfg.Live = livecfg.New(livecfg.Snapshot{CheckinOnAdd: true})
 		loginRouteToken(up, loginCNHost, `{"accessToken":"at-cn2","refreshToken":"rt-cn2","expiresIn":3600,"domain":"copilot.tencent.com"}`)
 		loginRouteAccount(up, loginCNHost, `{"uid":"u-cn2","nickname":"已签新号"}`)
 		up.on(http.MethodPost, autoBillingHost, checkinPathCN, "", autoFail(400, `{"code":10001,"msg":"今天已签到"}`))
@@ -530,6 +667,7 @@ func TestLoginPollAuxFailures(t *testing.T) {
 
 	t.Run("global 注册激活与 trial 失败用分号连接", func(t *testing.T) {
 		p, up, _ := newLoginPanel(t)
+		p.cfg.Live = livecfg.New(livecfg.Snapshot{CheckinOnAdd: true})
 		loginRouteToken(up, loginGlobalHost, `{"accessToken":"at-glb","refreshToken":"rt-glb","expiresIn":3600,"domain":"www.workbuddy.ai"}`)
 		loginRouteAccount(up, loginGlobalHost, `{"uid":"u-glb","nickname":"国际号"}`)
 		up.on(http.MethodGet, loginGlobalHost, globalRegisterStatus, "", autoOK(`{"code":1,"msg":"register boom"}`))
@@ -585,4 +723,146 @@ func TestLoginRegions(t *testing.T) {
 	if strings.Join(codes, ",") != "HK,MO,SG,TH,PH,MY,ID" {
 		t.Fatalf("地区顺序不对: %v", codes)
 	}
+}
+
+// TestLoginPollDeviceTokenPersistence 验证面板 OAuth 登录全链路注入外部 X-Device-Token 并随凭证落盘，
+// 支持 >1KB（如 1066B）完整令牌，且老号重登在未配置外部源时保留原有 device_token。
+func TestLoginPollDeviceTokenPersistence(t *testing.T) {
+	t.Run("device_token_file 注入全三步并落盘（含 1066B 完整令牌）", func(t *testing.T) {
+		p, up, dir := newLoginPanel(t)
+		longTok := "v3:" + strings.Repeat("Z", 1063)
+		dtFile := t.TempDir() + "/device_token.txt"
+		if err := os.WriteFile(dtFile, []byte(longTok+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.cfg.Upstream.DeviceTokenFile = dtFile
+
+		loginRouteState(up, loginCNHost, "st-dt", "https://auth.example/dt")
+		loginRouteToken(up, loginCNHost, `{"accessToken":"at-dt","refreshToken":"rt-dt","expiresIn":3600,"domain":"www.workbuddy.cn"}`)
+		loginRouteAccount(up, loginCNHost, `{"uid":"u-dt-1","nickname":"设备号"}`)
+		up.on(http.MethodPost, autoBillingHost, resourcePathCN, "", autoOK(loginResourceBody(50, 100)))
+
+		loginStartOK(t, p, `{"realm":"cn"}`)
+		rec := loginPollState(p, "st-dt")
+		autoWantCode(t, rec, http.StatusOK)
+
+		for _, r := range []autoReq{
+			up.requestsTo(http.MethodPost, loginCNHost, loginStatePath, "")[0],
+			up.requestsTo(http.MethodGet, loginCNHost, loginTokenPath, "")[0],
+			up.requestsTo(http.MethodGet, loginCNHost, loginAccountPathCN, "")[0],
+		} {
+			if got := r.Header.Get("X-Device-Token"); got != longTok {
+				t.Fatalf("%s %s X-Device-Token 长度=%d，期望 %d", r.Method, r.Path, len(got), len(longTok))
+			}
+		}
+		saved := loadAuth(t, dir, "u-dt-1")
+		if saved.DeviceToken != longTok {
+			t.Fatalf("落盘 auth.DeviceToken 长度=%d，期望 %d", len(saved.DeviceToken), len(longTok))
+		}
+	})
+
+	t.Run("老号重登无外部源时保留原 device_token，有推送新源时更新落盘", func(t *testing.T) {
+		p, up, dir := newLoginPanel(t)
+		prev := &auth.Auth{
+			UID:          "u-relogin",
+			Nickname:     "老号",
+			AccessToken:  "at-old",
+			RefreshToken: "rt-old",
+			DeviceToken:  "v3:old-manual-token",
+		}
+		p.cfg.Pool.Add(prev)
+
+		loginRouteToken(up, loginCNHost, `{"accessToken":"at-2","refreshToken":"rt-2","expiresIn":3600,"domain":"www.workbuddy.cn"}`)
+		loginRouteAccount(up, loginCNHost, `{"uid":"u-relogin","nickname":"老号"}`)
+		up.on(http.MethodPost, autoBillingHost, resourcePathCN, "", autoOK(loginResourceBody(60, 100)))
+		seedLogin(p, "st-keep", "cn")
+
+		rec := loginPollState(p, "st-keep")
+		autoWantCode(t, rec, http.StatusOK)
+		if got := loadAuth(t, dir, "u-relogin").DeviceToken; got != "v3:old-manual-token" {
+			t.Fatalf("无外部源重登应保留老号原 device_token，got %q", got)
+		}
+
+		if _, err := p.cfg.Upstream.SetPushedDeviceToken("", "v3:pushed-fresh-token", 0); err != nil {
+			t.Fatal(err)
+		}
+		seedLogin(p, "st-update", "cn")
+		rec2 := loginPollState(p, "st-update")
+		autoWantCode(t, rec2, http.StatusOK)
+		if got := loadAuth(t, dir, "u-relogin").DeviceToken; got != "v3:pushed-fresh-token" {
+			t.Fatalf("有外部实时源重登应更新落盘 device_token，got %q", got)
+		}
+	})
+
+	t.Run("原账号重新登录按目标 UID 命中按号目录与按号推送并在全三步透传令牌与平台", func(t *testing.T) {
+		p, up, dir := newLoginPanel(t)
+		perDir := t.TempDir()
+		acctTok := "v3:per-dir-relogin-token-1234567890"
+		if err := os.WriteFile(perDir+"/u-dir-relogin.json", []byte(`{"token":"`+acctTok+`","platform":"windows"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.cfg.Upstream.SetDeviceTokenFile(perDir)
+
+		orig := &auth.Auth{
+			UID:          "u-dir-relogin",
+			Nickname:     "按号目录老号",
+			AccessToken:  "at-old",
+			RefreshToken: "rt-old",
+			FilePath:     dir + "/workbuddy-u-dir-relogin.json",
+		}
+		if err := orig.SaveAtomic(); err != nil {
+			t.Fatal(err)
+		}
+		p.cfg.Pool.Add(orig)
+		p.cfg.Pool.Disable(orig.UID, "12153 session dead")
+
+		up.on(http.MethodPost, loginCNHost, loginStatePath, "windows",
+			autoOK(autoEnvelope(`{"state":"st-dir-relogin","authUrl":"https://auth.example/dir-relogin"}`)))
+		up.on(http.MethodGet, loginCNHost, loginTokenPath, "windows",
+			autoOK(autoEnvelope(`{"accessToken":"at-new","refreshToken":"rt-new","expiresIn":3600,"domain":"www.workbuddy.cn"}`)))
+		up.on(http.MethodGet, loginCNHost, loginAccountPathCN, "windows",
+			autoOK(autoEnvelope(`{"uid":"u-dir-relogin","nickname":"按号目录老号"}`)))
+
+		autoWantCode(t, postJSON(t, p, "/panel/api/accounts/u-dir-relogin/relogin", `{}`), http.StatusOK)
+		autoWantCode(t, loginPollState(p, "st-dir-relogin"), http.StatusOK)
+
+		for _, r := range []autoReq{
+			up.requestsTo(http.MethodPost, loginCNHost, loginStatePath, "windows")[0],
+			up.requestsTo(http.MethodGet, loginCNHost, loginTokenPath, "windows")[0],
+			up.requestsTo(http.MethodGet, loginCNHost, loginAccountPathCN, "windows")[0],
+		} {
+			if got := r.Header.Get("X-Device-Token"); got != acctTok {
+				t.Fatalf("%s %s 应按原账号 UID 命中按号目录令牌，got %q want %q", r.Method, r.Path, got, acctTok)
+			}
+			if got := r.Header.Get("X-Client-Platform"); got != "windows" {
+				t.Fatalf("%s %s 应自动切换为 windows 画像，got %q", r.Method, r.Path, got)
+			}
+		}
+		if got := loadAuth(t, dir, "u-dir-relogin").DeviceToken; got != acctTok {
+			t.Fatalf("重登落盘 device_token 应更新为 %q，got %q", acctTok, got)
+		}
+
+		// 按号推送覆盖按号目录，且同样透传到重登全三步。
+		pushTok := "v3:per-push-relogin-token-9876543210"
+		if _, err := p.cfg.Upstream.SetPushedDeviceTokenWithPlatform("u-dir-relogin", pushTok, "windows", 0); err != nil {
+			t.Fatal(err)
+		}
+		up.on(http.MethodPost, loginCNHost, loginStatePath, "windows",
+			autoOK(autoEnvelope(`{"state":"st-push-relogin","authUrl":"https://auth.example/push-relogin"}`)))
+		autoWantCode(t, postJSON(t, p, "/panel/api/accounts/u-dir-relogin/relogin", `{}`), http.StatusOK)
+		autoWantCode(t, loginPollState(p, "st-push-relogin"), http.StatusOK)
+		for _, reqs := range [][]autoReq{
+			up.requestsTo(http.MethodPost, loginCNHost, loginStatePath, "windows"),
+			up.requestsTo(http.MethodGet, loginCNHost, loginTokenPath, "windows"),
+			up.requestsTo(http.MethodGet, loginCNHost, loginAccountPathCN, "windows"),
+		} {
+			last := reqs[len(reqs)-1]
+			if got := last.Header.Get("X-Device-Token"); got != pushTok {
+				t.Fatalf("按号推送重登 %s %s X-Device-Token = %q want %q", last.Method, last.Path, got, pushTok)
+			}
+		}
+		if got := loadAuth(t, dir, "u-dir-relogin").DeviceToken; got != pushTok {
+			t.Fatalf("按号推送重登落盘 device_token = %q want %q", got, pushTok)
+		}
+	})
 }

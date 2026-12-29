@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,9 @@ import (
 // 返回结果和上游回复的文字。号不存在、挑不出模型返回 error，上游的失败写在结果里。
 type LivenessFunc func(ctx context.Context, uid, model string, scheduled bool) (pool.LivenessResult, string, error)
 
-// livenessAllConcurrency 全部测活同时测几个号。定时测活一个一个来，要测的号本来就少。
-const livenessAllConcurrency = 2
+// livenessAllConcurrency 全部测活与批量测活的并发上限。
+// 改为串行（1）并叠加账号间随机错峰，避免大号池短时间内多号同出口并发探活触发风控。
+const livenessAllConcurrency = 1
 
 var (
 	// ErrLivenessBusy 已有一批测活在跑（全部测活或定时测活）。
@@ -62,26 +64,28 @@ func (s *Scheduler) TestAccount(ctx context.Context, uid, model string) (pool.Li
 	return fn(ctx, uid, model, false)
 }
 
-// StartLivenessAll 面板「全部测活」：后台测所有没被人工禁用、没被代理池拦着的号（暂停选号、网关自动禁用的也测），
-// 同时测 livenessAllConcurrency 个，结果记在各号的「上次测活」里。返回要测的号数。
-func (s *Scheduler) StartLivenessAll() (int, error) {
-	return s.startLivenessBatch("全部测活", func(st pool.Status) bool {
+// StartLivenessAll 面板「全部测活」：后台逐个串行错峰测所有没被人工禁用、没被代理池拦着的号
+// （暂停选号、网关自动禁用的也测），model 为空时按各号最便宜的可用模型测，非空时整批统一用该模型测；
+// 结果记在各号的「上次测活」里。返回要测的号数。
+func (s *Scheduler) StartLivenessAll(model string) (int, error) {
+	return s.startLivenessBatch("全部测活", model, func(st pool.Status) bool {
 		return !st.Disabled || st.DisabledReason != pool.ManualDisableReason // 人工禁用的不测
 	})
 }
 
-// StartLivenessFor 面板多选后的「测活」：后台测选中的号，人工禁用的也测（是使用者自己挑的），代理池拦着的
-// 跳过，不在池里的 uid 不管。并发和结果记法同全部测活，和它、定时测活共用「同时只跑一批」。返回要测的号数。
-func (s *Scheduler) StartLivenessFor(uids []string) (int, error) {
+// StartLivenessFor 面板多选后的「测活」：后台逐个串行错峰测选中的号，人工禁用的也测（是使用者自己挑的），
+// 代理池拦着的跳过，不在池里的 uid 不管。model 为空时按各号最便宜模型测，非空时整批统一用该模型测；
+// 节流和结果记法同全部测活，和它、定时测活共用「同时只跑一批」。返回要测的号数。
+func (s *Scheduler) StartLivenessFor(uids []string, model string) (int, error) {
 	want := make(map[string]bool, len(uids))
 	for _, uid := range uids {
 		want[uid] = true
 	}
-	return s.startLivenessBatch("批量测活", func(st pool.Status) bool { return want[st.UID] })
+	return s.startLivenessBatch("批量测活", model, func(st pool.Status) bool { return want[st.UID] })
 }
 
 // startLivenessBatch 在后台测 pick 挑中、没被代理池拦着的号（代理池拦着的请求出不去，测不了）。
-func (s *Scheduler) startLivenessBatch(kind string, pick func(pool.Status) bool) (int, error) {
+func (s *Scheduler) startLivenessBatch(kind, model string, pick func(pool.Status) bool) (int, error) {
 	fn := s.liveness()
 	if fn == nil {
 		return 0, ErrLivenessUnavailable
@@ -89,6 +93,7 @@ func (s *Scheduler) startLivenessBatch(kind string, pick func(pool.Status) bool)
 	if !s.livenessRunning.CompareAndSwap(false, true) {
 		return 0, ErrLivenessBusy
 	}
+	model = strings.TrimSpace(model)
 	var uids []string
 	for _, st := range s.cfg.Pool.List() {
 		if st.ProxyBlocked == "" && pick(st) {
@@ -97,7 +102,9 @@ func (s *Scheduler) startLivenessBatch(kind string, pick func(pool.Status) bool)
 	}
 	go func() {
 		defer s.livenessRunning.Store(false)
-		runLiveness(context.Background(), fn, uids, livenessAllConcurrency, kind, false, nil)
+		runLiveness(context.Background(), fn, uids, model, livenessAllConcurrency, kind, false, func(c context.Context) bool {
+			return s.sleepAccountGap(c, 0)
+		})
 	}()
 	return len(uids), nil
 }
@@ -114,7 +121,8 @@ func (s *Scheduler) runLivenessScheduled(ctx context.Context) {
 	}
 	defer s.livenessRunning.Store(false)
 	if uids := s.cfg.Pool.LivenessDue(time.Now()); len(uids) > 0 {
-		runLiveness(ctx, fn, uids, 1, "定时测活", true, func(c context.Context) bool {
+		shuffleTasks(s, uids)
+		runLiveness(ctx, fn, uids, "", 1, "定时测活", true, func(c context.Context) bool {
 			return s.sleepAccountGap(c, 0)
 		})
 	}
@@ -131,9 +139,13 @@ func (s *Scheduler) runLivenessScheduled(ctx context.Context) {
 	}
 }
 
-// runLiveness 按并发上限测完 uids，前后各记一行任务日志（kind 写是哪种测活）。
-func runLiveness(ctx context.Context, fn LivenessFunc, uids []string, conc int, kind string, scheduled bool, between func(context.Context) bool) {
-	log.Printf("liveness %s开始：%d 个号", kind, len(uids))
+// runLiveness 按并发上限测完 uids，前后各记一行任务日志（kind 写是哪种测活；model 非空时记录指定模型）。
+func runLiveness(ctx context.Context, fn LivenessFunc, uids []string, model string, conc int, kind string, scheduled bool, between func(context.Context) bool) {
+	if model != "" {
+		log.Printf("liveness %s开始：%d 个号（model=%s）", kind, len(uids), model)
+	} else {
+		log.Printf("liveness %s开始：%d 个号", kind, len(uids))
+	}
 	var ok, bad atomic.Int32
 	sem := make(chan struct{}, conc)
 	var wg sync.WaitGroup
@@ -149,7 +161,7 @@ func runLiveness(ctx context.Context, fn LivenessFunc, uids []string, conc int, 
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			res, _, err := fn(ctx, uid, "", scheduled)
+			res, _, err := fn(ctx, uid, model, scheduled)
 			switch {
 			case err != nil:
 				log.Printf("liveness WARN %v", err)

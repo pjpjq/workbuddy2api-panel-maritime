@@ -63,6 +63,10 @@ type Auth struct {
 	// 手写扁平形 auth 文件可直接写 "device_token": "..."；插件 OAuth 嵌套形
 	// 顶层 device_token 也会被解析（与桌面端共用状态文件的部署方式）。
 	DeviceToken string
+	// DeviceID 账号绑定的稳定设备标识（小写 UUID，来源 auth 文件顶层 device_id 键）。
+	// 登录发起 /auth/state 时生成并持久化，后续 /auth/sessions/report 与重新登录复用同一值，
+	// 使登录与会话上报保持一致的 X-Device-Id / X-Channel-Device-Id；旧文件缺失时由上游按 UID 稳定派生。
+	DeviceID string
 
 	// proxy 号绑的出站代理（代理池，见 internal/proxies），落盘于顶层 proxy 对象，嵌套形与扁平形
 	// 共用。零值 = 没绑，走默认线路（环境变量里的代理或直连）。读写都持 a.mu（ProxyBinding /
@@ -71,6 +75,9 @@ type Auth struct {
 	// proxyURL 凭证顶层的 proxy_url（CLIProxyAPI 插件等工具的写法）：只在导入、启动时用来认出该绑
 	// 哪个代理（TakeProxyURL），取走即清空，不写回。
 	proxyURL string
+	// retired 该凭证对象已被新登录/重新登录或移除替换；置为 true 后 SaveAtomic 直接跳过写盘，
+	// 防止并发在途刷新把旧凭证写回磁盘覆盖新凭证。读写均持 a.mu。
+	retired bool
 }
 
 // ProxyBinding 号绑的出站代理。ID 为空而 Pool 非空 = 绑了池但池里暂时没有空位（等代理）。
@@ -119,6 +126,68 @@ func (a *Auth) Lock() { a.mu.Lock() }
 
 // Unlock 释放 a.Lock 获取的锁。
 func (a *Auth) Unlock() { a.mu.Unlock() }
+
+// Retire 将当前凭证对象标为已退役，阻止其后续 SaveAtomic 覆写已被新凭证替换或移除的磁盘文件。
+func (a *Auth) Retire() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.retired = true
+	a.mu.Unlock()
+}
+
+// IsRetired 报告该凭证对象是否已被替换或移除。
+func (a *Auth) IsRetired() bool {
+	if a == nil {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.retired
+}
+
+// ReplaceAtomic 将 next 原子落盘并把 old 标为已退役，阻止旧凭证对象并发写回覆盖新文件。
+// 全程持 old.mu：等正在进行的旧 SaveAtomic 结束，新凭证写盘成功后再置 old.retired=true；
+// 若新凭证写盘失败，old 维持未退役、原状态不受影响。
+func ReplaceAtomic(old, next *Auth) error {
+	if next == nil {
+		return fmt.Errorf("nil auth")
+	}
+	if old == nil || old == next {
+		return next.SaveAtomic()
+	}
+	old.mu.Lock()
+	defer old.mu.Unlock()
+	if err := next.SaveAtomic(); err != nil {
+		return err
+	}
+	old.retired = true
+	return nil
+}
+
+// AdoptDiskTokens 若当前凭证对象尚未退役，且磁盘凭证带有不同的 refreshToken（且到期时间不倒退），
+// 在锁内原子采纳磁盘令牌三元组并返回 true。已退役对象一律返回 false，阻止旧刷新读取并消耗并发重登的新令牌。
+func (a *Auth) AdoptDiskTokens(disk *Auth) bool {
+	if a == nil || disk == nil || strings.TrimSpace(disk.RefreshToken) == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.retired || disk.RefreshToken == a.RefreshToken {
+		return false
+	}
+	// 单调性守卫：若内存与磁盘都有明确到期时间且磁盘更早，说明磁盘是此前写盘失败遗留的旧凭证，绝不倒退回旧 RT。
+	if a.ExpiresAt > 0 && disk.ExpiresAt > 0 && disk.ExpiresAt < a.ExpiresAt {
+		return false
+	}
+	a.AccessToken = disk.AccessToken
+	a.RefreshToken = disk.RefreshToken
+	if disk.ExpiresAt > 0 {
+		a.ExpiresAt = disk.ExpiresAt
+	}
+	return true
+}
 
 // AccessTokenValue 加锁读取 AccessToken（出站请求头一律经此取值，勿直读字段）。
 //
@@ -181,6 +250,16 @@ func (a *Auth) RefreshTokenValue() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.RefreshToken
+}
+
+// DeviceIDValue 加锁读取账号绑定的稳定设备标识（空表示未落盘，由调用方按 UID 派生）。
+func (a *Auth) DeviceIDValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.TrimSpace(a.DeviceID)
 }
 
 // globalEnabled 全局开关：global realm 是否路由（D5 双保险）。
@@ -375,6 +454,8 @@ func Parse(raw []byte) (*Auth, error) {
 			} `json:"account"`
 			// DeviceToken 顶层 device_token（嵌套形与扁平形共用；手写时无需嵌进 auth 对象）。
 			DeviceToken string `json:"device_token"`
+			// DeviceID 顶层 device_id（稳定设备 UUID，嵌套形与扁平形共用）。
+			DeviceID string `json:"device_id"`
 			// Proxy、ProxyURL 顶层 proxy、proxy_url（两种形状共用），见 Auth.proxy。
 			Proxy    ProxyBinding `json:"proxy"`
 			ProxyURL string       `json:"proxy_url"`
@@ -398,6 +479,7 @@ func Parse(raw []byte) (*Auth, error) {
 			IDP:                n.Account.IDP,
 			TokenType:          n.Auth.TokenType,
 			DeviceToken:        n.DeviceToken,
+			DeviceID:           strings.TrimSpace(n.DeviceID),
 			proxy:              n.Proxy,
 			proxyURL:           strings.TrimSpace(n.ProxyURL),
 		}
@@ -417,6 +499,7 @@ func Parse(raw []byte) (*Auth, error) {
 			IDP            *string      `json:"idp"`
 			TokenType      *string      `json:"tokenType"`
 			DeviceToken    string       `json:"device_token"`
+			DeviceID       string       `json:"device_id"`
 			Proxy          ProxyBinding `json:"proxy"`
 			ProxyURL       string       `json:"proxy_url"`
 		}
@@ -439,6 +522,7 @@ func Parse(raw []byte) (*Auth, error) {
 			IDP:                f.IDP,
 			TokenType:          f.TokenType,
 			DeviceToken:        f.DeviceToken,
+			DeviceID:           strings.TrimSpace(f.DeviceID),
 			proxy:              f.Proxy,
 			proxyURL:           strings.TrimSpace(f.ProxyURL),
 		}
@@ -499,6 +583,9 @@ func (a *Auth) documentLocked() map[string]any {
 	if a.DeviceToken != "" {
 		doc["device_token"] = a.DeviceToken
 	}
+	if id := strings.TrimSpace(a.DeviceID); id != "" {
+		doc["device_id"] = id
+	}
 	// 绑了代理才写 proxy；proxy_url 只是导入时的线索，不写回（认出的代理已记在 proxy 里）。
 	if !a.proxy.Empty() {
 		doc["proxy"] = a.proxy
@@ -508,10 +595,13 @@ func (a *Auth) documentLocked() map[string]any {
 
 // SaveAtomic 以嵌套形原子写回 FilePath（tmp + rename），保持嵌套形（插件可读）格式。
 // 全程持 a.mu：防止与 RefreshToken 修改 token 字段并发，杜绝写回半更新。
-// 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件。
+// 防御：accessToken 为空时拒绝写回，避免误用空凭证覆盖有效文件；对象已退役（retired）时静默跳过。
 func (a *Auth) SaveAtomic() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.retired {
+		return nil
+	}
 	if strings.TrimSpace(a.AccessToken) == "" {
 		return fmt.Errorf("save refused: empty accessToken (uid=%s)", a.UID)
 	}

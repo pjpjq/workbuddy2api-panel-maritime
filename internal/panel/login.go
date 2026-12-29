@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/yreidev/workbuddy2api-panel/internal/auth"
+	"github.com/yreidev/workbuddy2api-panel/internal/pool"
 	"github.com/yreidev/workbuddy2api-panel/internal/proxies"
 	"github.com/yreidev/workbuddy2api-panel/internal/upstream"
 )
@@ -86,6 +87,15 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			pool = reqBody.Pool
 		}
 	}
+	var target *auth.Auth
+	if uid := r.PathValue("uid"); uid != "" {
+		target = p.cfg.Pool.AuthByUID(uid)
+		if target == nil {
+			writeErr(w, http.StatusNotFound, "原账号已移除")
+			return
+		}
+		realm = target.Realm()
+	}
 	// 顺手回收过期会话，防"开弹窗走开"的 state 滞留；它们在代理池里占的位子先放掉，下面才占得到。
 	p.loginMu.Lock()
 	var stale []string
@@ -102,21 +112,38 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 	hold, proxy := "", ""
 	if p.cfg.Proxies != nil {
 		var err error
-		if hold, proxy, err = p.cfg.Proxies.HoldForLogin(pool, realm); err != nil {
+		if target != nil {
+			proxy, _, _, err = p.cfg.Proxies.RouteAccount(target.UID)
+		} else {
+			hold, proxy, err = p.cfg.Proxies.HoldForLogin(pool, realm)
+		}
+		if err != nil {
 			writeProxyErr(w, err)
 			return
 		}
 	}
-	st, err := p.cfg.Upstream.LoginAuthState(realm, proxy)
+	var (
+		st  upstream.LoginAuthState
+		err error
+	)
+	if target != nil {
+		st, err = p.cfg.Upstream.LoginAuthStateForAccount(realm, proxy, upstream.AccountDeviceID(target), target.UID)
+	} else {
+		st, err = p.cfg.Upstream.LoginAuthState(realm, proxy)
+	}
 	if err != nil {
 		p.releaseLogin(hold)
 		writeErr(w, http.StatusBadGateway, loginStartError(err))
 		return
 	}
 	p.loginMu.Lock()
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm, trace: st.Trace, pool: pool, hold: hold, proxy: proxy}
+	p.logins[st.State] = loginSession{target: target, created: time.Now(), realm: realm, trace: st.Trace, pool: pool, hold: hold, proxy: proxy}
 	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
+	if target != nil {
+		log.Printf("panel: 发起 OAuth 重新登录 uid=%s realm=%s（state=%s...）", target.UID, realm, st.State[:min(8, len(st.State))])
+	} else {
+		log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
 }
 
@@ -129,8 +156,15 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.loginMu.Lock()
 	sess, known := p.logins[state]
+	expired := known && time.Since(sess.created) > loginTTL
+	if expired {
+		delete(p.logins, state)
+	}
 	p.loginMu.Unlock()
-	if !known {
+	if !known || expired {
+		if expired {
+			p.releaseLogin(sess.hold)
+		}
 		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
 		return
 	}
@@ -156,14 +190,47 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	// （filepath.Join("./auths", "workbuddy-../../evil.json") → auths/evil.json）。
 	// UID 是腾讯侧账号标识，实测为 UUID（十六进制与连字符），故只放行 [A-Za-z0-9_-]。
 	if !validUID(acct.UID) {
+		p.loginMu.Lock()
+		delete(p.logins, state)
+		p.loginMu.Unlock()
+		p.releaseLogin(sess.hold)
 		writeErr(w, http.StatusBadGateway, "上游返回的 uid 含非法字符，拒绝落盘（防路径穿越）")
 		return
 	}
 
+	if sess.target != nil {
+		p.loginMu.Lock()
+		_, active := p.logins[state]
+		delete(p.logins, state)
+		p.loginMu.Unlock()
+		if !active || time.Since(sess.created) > loginTTL {
+			writeErr(w, http.StatusConflict, "授权已结束，请重新发起登录")
+			return
+		}
+		if acct.UID != sess.target.UID || acct.EnterpriseID != sess.target.EnterpriseID {
+			writeErr(w, http.StatusConflict, "登录的账号或企业与原账号不符，未更新凭证")
+			return
+		}
+	}
 	// 凭证落盘（嵌套形，与 auths/ 目录既有格式一致）→ 热加载进池。
 	if err := os.MkdirAll(p.cfg.AuthDir, 0o755); err != nil {
 		writeErr(w, http.StatusInternalServerError, "mkdir auth dir: "+err.Error())
 		return
+	}
+	// 代理与账号级设备令牌：原来就在号池里的号沿用原来的绑定（重新登录只是换凭证）；
+	// 本次登录解析到外部 X-Device-Token 时同步落盘，未配置外部源且老号原本有 device_token 时保留旧值。
+	_, existing := p.cfg.Pool.Status(acct.UID)
+	deviceToken := p.cfg.Upstream.LoginDeviceTokenForRealm(sess.realm, acct.UID)
+	deviceID := upstream.LoginDeviceID(sess.trace)
+	if existing {
+		if prev := p.cfg.Pool.AuthByUID(acct.UID); prev != nil {
+			if deviceToken == "" {
+				deviceToken = prev.DeviceToken
+			}
+			if deviceID == "" {
+				deviceID = prev.DeviceIDValue()
+			}
+		}
 	}
 	a := &auth.Auth{
 		AccessToken:  tok.AccessToken,
@@ -173,6 +240,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
+		DeviceToken:  deviceToken,
+		DeviceID:     deviceID,
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	acct.ApplyTo(a, tok)
@@ -186,8 +255,6 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// CN 也显式补 realm 键（幂等），让 auth 文件形态统一（与 LoadDir 存量迁移对齐）。
 		_, _ = a.BackfillRealm()
 	}
-	// 代理：原来就在号池里的号沿用原来的绑定（重新登录只是换凭证）；新号绑在登录走的那个代理上。
-	_, existing := p.cfg.Pool.Status(acct.UID)
 	if p.cfg.Proxies != nil {
 		if existing {
 			a.SetProxyBinding(p.cfg.Proxies.Binding(acct.UID))
@@ -195,20 +262,35 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 			a.SetProxyBinding(auth.ProxyBinding{ID: sess.proxy})
 		}
 	}
-	if err := a.SaveAtomic(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
-		return
+	if sess.target != nil {
+		if err := p.cfg.Pool.ReplaceLogin(sess.target, a); err != nil {
+			if errors.Is(err, pool.ErrAccountChanged) {
+				writeErr(w, http.StatusConflict, err.Error())
+			} else {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+	} else {
+		if err := a.SaveAtomic(); err != nil {
+			writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
+			return
+		}
+		p.cfg.Pool.Add(a)
+		p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 	}
-	p.cfg.Pool.Add(a)
-	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 	var proxyView proxies.AccountView
 	if p.cfg.Proxies != nil {
-		if existing || sess.pool == proxies.NoPool {
+		if sess.target != nil {
+			p.cfg.Proxies.ReplaceAuth(a)
+		} else if existing || sess.pool == proxies.NoPool {
 			p.cfg.Proxies.Track(a, false)
 		} else {
 			p.cfg.Proxies.TrackInto(a, sess.pool) // 占的代理没了就在这个池（没选池就是默认池）里重新分
 		}
-		p.releaseLogin(sess.hold)
+		if sess.target == nil {
+			p.releaseLogin(sess.hold)
+		}
 		proxyView = p.cfg.Proxies.AccountViews()[acct.UID]
 	}
 
@@ -220,7 +302,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	total := int64(0)
 	if proxyView.Blocked != "" {
 		checkinMsg = "先不签到：" + proxyView.Blocked
-	} else {
+	} else if sess.target == nil {
 		if sess.realm == "global" {
 			// 注册激活（幂等）：region required 时自动补地区（白名单首个，HK）后重新激活。
 			// 失败不阻断登录结果（auth 已落盘），只在返回字段里体现。
@@ -238,7 +320,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 				log.Printf("panel: global trial uid=%s 已领", acct.UID)
 			}
 		}
-		if !a.IsEnterprise() {
+		if p.checkinOnAdd() && !a.IsEnterprise() {
+			// 仅当 schedule.checkin_on_add=true 时在登录后立即签到；默认关闭，交由定时签到错峰执行。
 			// 企业版跳过签到：上游 POST /v2/billing/meter/daily-checkin 对企业号
 			// 400 code 10001「企业账号不支持该操作」，发了只会把该错误写进登录返回。
 			// 今日已签到（幂等拒绝）同样视为已签并打标，不写入 checkin_message（避免阻断登录弹窗自动关闭）。
@@ -254,7 +337,10 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if proxyView.Blocked == "" {
+	if proxyView.Blocked == "" && p.cfg.Scheduler != nil {
+		p.cfg.Scheduler.NotifySessionLogin(a)
+	}
+	if proxyView.Blocked == "" && sess.target == nil {
 		if rm, tt, expiring, earliestAt, earliestRemaining, err := p.cfg.Upstream.UserResourceDetailedWithExpiry(a, p.expiringSoonWindow()); err == nil {
 			remain, total = rm, tt
 			p.cfg.Pool.ReenableIfCredits(acct.UID, rm, tt)
@@ -265,8 +351,18 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	p.loginMu.Lock()
 	delete(p.logins, state)
 	p.loginMu.Unlock()
-	log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
-	writeJSON(w, http.StatusOK, map[string]any{
+	stillDisabled := false
+	disabledReason := ""
+	if sess.target != nil {
+		if st, ok := p.cfg.Pool.Status(acct.UID); ok {
+			stillDisabled = st.Disabled
+			disabledReason = st.DisabledReason
+		}
+		log.Printf("panel: 原账号已重新登录 uid=%s nickname=%q realm=%s still_disabled=%v", acct.UID, acct.Nickname, sess.realm, stillDisabled)
+	} else {
+		log.Printf("panel: 新账号已热加载 uid=%s nickname=%q realm=%s（免重启生效）", acct.UID, acct.Nickname, sess.realm)
+	}
+	resp := map[string]any{
 		"done":            true,
 		"uid":             acct.UID,
 		"nickname":        acct.Nickname,
@@ -277,7 +373,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// proxy 号的代理情况（没装代理池或没绑时是零值）；proxy_kept 号原来就在号池里，沿用了原来的绑定。
 		"proxy":      proxyView,
 		"proxy_kept": existing && p.cfg.Proxies != nil,
-	})
+	}
+	if stillDisabled {
+		resp["still_disabled"] = true
+		if disabledReason != "" {
+			resp["disabled_reason"] = disabledReason
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // releaseLogin 放掉登录在代理池里占的位子（没装代理池或没占位时什么都不做）。
